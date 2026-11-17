@@ -2162,8 +2162,42 @@ pub(super) fn clone_materialized_text(value: &str, part: &str) -> Result<String,
     Ok(clone)
 }
 
+#[cfg(any(feature = "native-formats", feature = "legacy-office-formats", feature = "iwork-formats", all(test, feature = "odf-formats")))]
+fn optional_speaker_notes<T: Default>(
+    result: Result<T, Diagnostic>, diagnostics: &mut Vec<Diagnostic>,
+) -> Result<T, Diagnostic> {
+    use crate::diagnostic::DiagnosticCode;
+    match result {
+        Err(mut error) if matches!(error.code, DiagnosticCode::FormatInvalid | DiagnosticCode::XmlInvalid) => {
+            error.severity = crate::diagnostic::Severity::Warning;
+            error.fidelity = crate::diagnostic::Fidelity::Omitted;
+            error.message = format!("speaker notes omitted: {}", error.message);
+            diagnostics.push(error);
+            Ok(T::default())
+        }
+        result => result,
+    }
+}
+
 #[cfg(all(test, any(feature = "native-formats", feature = "odf-formats")))]
 mod tests {
+    #[test]
+    fn optional_notes_preserve_safety_errors() {
+        use crate::diagnostic::{Diagnostic, DiagnosticCode, Phase, Severity};
+        let mut diagnostics = Vec::new();
+        let result: Option<String> = super::optional_speaker_notes(
+            Err(Diagnostic::fatal(DiagnosticCode::FormatInvalid, Phase::Parse, None, "bad optional data")),
+            &mut diagnostics).unwrap();
+        assert!(result.is_none());
+        assert_eq!(diagnostics[0].severity, Severity::Warning);
+        for code in [DiagnosticCode::ObjectLimit, DiagnosticCode::XmlDepthLimit,
+                     DiagnosticCode::ZipPathTraversal, DiagnosticCode::XmlDtdForbidden] {
+            assert!(super::optional_speaker_notes::<Option<String>>(
+                Err(Diagnostic::fatal(code, Phase::Parse, None, "unsafe")), &mut diagnostics).is_err());
+        }
+        assert_eq!(diagnostics.len(), 1);
+    }
+
     #[cfg(any(feature = "odf-formats", feature = "legacy-office-formats"))]
     #[test]
     fn odf_font_family_list_preserves_quoted_names() {

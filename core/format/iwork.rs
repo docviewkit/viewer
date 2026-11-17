@@ -9115,6 +9115,7 @@ fn keynote_preview_document(
     let mut missing_previews = 0_usize;
     let mut diagnostics = Vec::new();
     let mut native = KeynoteNativeStats::default();
+    let mut note_text_bytes = 0usize;
     for (index, slide_node_identifier) in slide_nodes.iter().copied().enumerate() {
         let unit_index = u32::try_from(index)
             .map_err(|_| iwa_error(DOCUMENT_COMPONENT, "Keynote slide index exceeds u32"))?;
@@ -9157,6 +9158,19 @@ fn keynote_preview_document(
             let bytes = package.required_part(&part)?;
             let mut archives = parse_iwa_archives(package, &part, &bytes, limits)?;
             archives.extend_from_slice(&object_archives);
+            let note = super::optional_speaker_notes(
+                keynote_speaker_notes(&archives, slide_identifier, &part, limits), &mut diagnostics)?;
+            if let Some(text) = note {
+                note_text_bytes = note_text_bytes.checked_add(text.len())
+                    .filter(|size| *size <= limits.max_total_uncompressed_bytes)
+                    .ok_or_else(|| Diagnostic::fatal(DiagnosticCode::ObjectLimit, Phase::Parse, None,
+                        "Keynote notes text exceeds materialization limit").in_part(&part))?;
+                units[index].slide = Some(crate::model::SlideMetadata {
+                    source_id: Some(slide_identifier.to_string()), source_part: Some(part.clone()),
+                    speaker_notes: Some(text), speaker_notes_part: Some(part.clone()),
+                    speaker_note_paragraphs: Vec::new(), number: unit_index + 1, hidden: false,
+                });
+            }
             let before = objects.len();
             let unsupported = keynote_native_slide_objects(
                 &mut diagnostics,
@@ -9309,6 +9323,18 @@ fn keynote_preview_document(
         scale_iwork_point_document(&mut document);
     }
     Ok(Some(document))
+}
+
+fn keynote_speaker_notes(archives: &[IwaArchive], identifier: u64, part: &str, limits: Limits)
+    -> Result<Option<String>, Diagnostic> {
+    // KN.SlideArchive.note -> KN.NoteArchive.containedStorage -> TSWP.StorageArchive.
+    let Some(slide) = archive_message(archives, identifier, KEYNOTE_SLIDE_TYPE, part)? else { return Ok(None); };
+    let Some(note_id) = keynote_reference_field(&slide.payload, 27, part)? else { return Ok(None); };
+    let Some(note) = archive_message(archives, note_id, 15, part)? else { return Ok(None); };
+    let Some(storage_id) = keynote_reference_field(&note.payload, 1, part)? else { return Ok(None); };
+    let Some(storage) = archive_message(archives, storage_id, IWORK_TEXT_STORAGE_TYPE, part)? else { return Ok(None); };
+    let text = normalize_keynote_text(&keynote_storage_text(&storage.payload, part, limits)?.text);
+    Ok((!text.trim().is_empty()).then_some(text))
 }
 
 fn keynote_slide_reference(bytes: &[u8]) -> Result<Option<u64>, Diagnostic> {
@@ -20338,6 +20364,19 @@ fn image_limit_error(part: &str, message: impl Into<String>) -> Diagnostic {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn real_presenter_notes_case() {
+        let bytes = include_bytes!("../../tests/fixtures/presenter-notes.key");
+        let document = detect_and_parse(bytes, Limits::default()).unwrap().unwrap();
+        assert_eq!(document.units.len(), 3);
+        for (index, expected) in ["vehicle", "cost", "BTCS"].iter().enumerate() {
+            let notes = document.units[index].slide.as_ref()
+                .and_then(|slide| slide.speaker_notes.as_deref()).unwrap_or("");
+            assert!(notes.contains(expected), "slide {index}: {notes:?}");
+            assert!(!document.objects.iter().any(|object| object.text.as_deref() == Some(notes)));
+        }
+    }
+
     use std::collections::HashMap;
 
     use super::{DOCUMENT_COMPONENT, detect_and_parse, push_keynote_native_object, read_varint};

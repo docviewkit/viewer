@@ -2930,6 +2930,16 @@ fn parse_content(
     parse_content_with_font_metrics(package, page_sizes, styles, &FontMetricTable::default())
 }
 
+// Expanded ODF whitespace shares one budget across all slides, not one budget per note.
+fn reserve_note_text(text: &mut String, extra: usize, total: &mut usize, limits: crate::limits::Limits)
+    -> Result<(), Diagnostic> {
+    *total = total.checked_add(extra).filter(|count| *count <= limits.max_xml_bytes)
+        .ok_or_else(|| Diagnostic::fatal(DiagnosticCode::ObjectLimit, Phase::Parse, None,
+            "ODP notes text exceeds limit").in_part(CONTENT_PART))?;
+    text.try_reserve(extra).map_err(|_| Diagnostic::fatal(DiagnosticCode::AllocationFailed,
+        Phase::Parse, None, "unable to allocate ODP notes text").in_part(CONTENT_PART))
+}
+
 fn parse_content_with_font_metrics(
     package: &dyn OdpSource,
     page_sizes: &HashMap<String, PageSize>,
@@ -2951,6 +2961,10 @@ fn parse_content_with_font_metrics(
     let mut table = None;
     let mut chart: Option<OdpChartParseState> = None;
     let mut notes_depth = None;
+    let mut note_text = String::new();
+    let mut note_text_bytes = 0;
+    let mut note_paragraph_depth = None;
+    let mut note_excluded_depth = None;
     let mut groups: Vec<GroupState> = Vec::new();
     let mut units = Vec::new();
     let mut objects = Vec::new();
@@ -2981,6 +2995,33 @@ fn parse_content_with_font_metrics(
             } => {
                 let local = local_name(name);
                 if notes_depth.is_some() {
+                    if note_excluded_depth.is_none() && local == "frame" && optional_attribute(&attributes, "class", CONTENT_PART)?
+                        .is_some_and(|class| class != "notes") && !empty {
+                        note_excluded_depth = Some(depth);
+                    }
+                    if note_excluded_depth.is_none() {
+                        if matches!(name, "text:p" | "text:h") {
+                            if !note_text.is_empty() {
+                                reserve_note_text(&mut note_text, 1, &mut note_text_bytes, package.limits())?;
+                                note_text.push('\n');
+                            }
+                            if !empty { note_paragraph_depth = Some(depth); }
+                        } else if note_paragraph_depth.is_some() {
+                            match name {
+                                "text:tab" | "text:line-break" => {
+                                    reserve_note_text(&mut note_text, 1, &mut note_text_bytes, package.limits())?;
+                                    note_text.push(if name == "text:tab" { '\t' } else { '\n' });
+                                }
+                                "text:s" => {
+                                    let count = optional_attribute(&attributes, "c", CONTENT_PART)?
+                                        .and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+                                    reserve_note_text(&mut note_text, count, &mut note_text_bytes, package.limits())?;
+                                    note_text.extend(std::iter::repeat_n(' ', count));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     if !empty {
                         depth = depth.saturating_add(1);
                     }
@@ -2989,6 +3030,9 @@ fn parse_content_with_font_metrics(
                 if local == "notes" && page.is_some() {
                     if !empty {
                         notes_depth = Some(depth);
+                        note_text.clear();
+                        note_paragraph_depth = None;
+                        note_excluded_depth = None;
                         depth = depth.saturating_add(1);
                     }
                     return Ok(());
@@ -4226,8 +4270,17 @@ fn parse_content_with_font_metrics(
                 depth = depth.saturating_sub(1);
                 let local = local_name(name);
                 if notes_depth.is_some() {
+                    if note_paragraph_depth == Some(depth) { note_paragraph_depth = None; }
+                    if note_excluded_depth == Some(depth) { note_excluded_depth = None; }
                     if local == "notes" && notes_depth == Some(depth) {
                         notes_depth = None;
+                        if let Some(slide) = units.last_mut().and_then(|unit: &mut Unit| unit.slide.as_mut()) {
+                            let text = note_text.trim().to_owned();
+                            if !text.is_empty() {
+                                slide.speaker_notes = Some(text);
+                                slide.speaker_notes_part = Some(CONTENT_PART.to_owned());
+                            }
+                        }
                     }
                     return Ok(());
                 }
@@ -4634,6 +4687,11 @@ fn parse_content_with_font_metrics(
             }
             XmlEvent::Text(text) => {
                 if notes_depth.is_some() {
+                    if note_paragraph_depth.is_some() && note_excluded_depth.is_none() {
+                        let value = decode_xml_text(text).map_err(|error| with_part(error, CONTENT_PART))?;
+                        reserve_note_text(&mut note_text, value.len(), &mut note_text_bytes, package.limits())?;
+                        note_text.push_str(&value);
+                    }
                     return Ok(());
                 }
                 if let Some(encoded) = frame
@@ -4711,6 +4769,10 @@ fn parse_content_with_font_metrics(
             }
             XmlEvent::Cdata(text) => {
                 if notes_depth.is_some() {
+                    if note_paragraph_depth.is_some() && note_excluded_depth.is_none() {
+                        reserve_note_text(&mut note_text, text.len(), &mut note_text_bytes, package.limits())?;
+                        note_text.push_str(text);
+                    }
                     return Ok(());
                 }
                 if let Some(encoded) = frame
@@ -11258,6 +11320,40 @@ fn with_part(error: Diagnostic, part: &str) -> Diagnostic {
 
 #[cfg(all(test, feature = "odf-formats"))]
 mod tests {
+    #[test]
+    fn notes_text_budget_is_document_wide() {
+        let mut text = String::new();
+        let mut total = 0;
+        let limits = Limits { max_xml_bytes: 8, ..Limits::default() };
+        super::reserve_note_text(&mut text, 5, &mut total, limits).unwrap();
+        text.clear();
+        assert_eq!(super::reserve_note_text(&mut text, 4, &mut total, limits).unwrap_err().code,
+            DiagnosticCode::ObjectLimit);
+    }
+
+    #[test]
+    fn real_flat_presenter_notes_case() {
+        let bytes = include_bytes!("../../tests/fixtures/presenter-notes.fodp");
+        let document = parse_flat(bytes, Limits::default(), &FontMetricTable::default()).unwrap();
+        assert_eq!(document.units.len(), 3);
+        for (index, expected) in ["vehicle", "cost", "BTCS"].iter().enumerate() {
+            assert!(document.units[index].slide.as_ref().unwrap().speaker_notes.as_ref().unwrap().contains(expected));
+        }
+    }
+
+    #[test]
+    fn real_presenter_notes_case() {
+        let bytes = include_bytes!("../../tests/fixtures/presenter-notes.odp");
+        let document = parse(&Package::open(bytes, Limits::default()).unwrap()).unwrap();
+        assert_eq!(document.units.len(), 3);
+        for (index, expected) in ["vehicle", "cost", "BTCS"].iter().enumerate() {
+            let notes = document.units[index].slide.as_ref()
+                .and_then(|slide| slide.speaker_notes.as_deref()).unwrap_or("");
+            assert!(notes.contains(expected), "slide {index}: {notes:?}");
+            assert!(!document.objects.iter().any(|object| object.text.as_deref() == Some(notes)));
+        }
+    }
+
     use super::{
         CONTENT_PART, CSS_PIXELS_PER_INCH, GraphicStyle, OdfImageClip, PageSize, StyleCatalog,
         normalized_odf_image_crop, odf_text_layout, odf_text_run, parse, parse_content, parse_flat,
@@ -13128,6 +13224,7 @@ mod tests {
         </office:document-content>"#;
         let parsed = parse_content_fixture(&[(CONTENT_PART, content)]).expect("valid slide notes");
 
+        assert_eq!(parsed.units[0].slide.as_ref().unwrap().speaker_notes.as_deref(), Some("Speaker notes must not render"));
         assert_eq!(parsed.objects.len(), 1);
         assert_eq!(
             parsed.objects[0].text.as_deref(),
