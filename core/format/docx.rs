@@ -138,6 +138,14 @@ struct DocxBorder {
 }
 
 impl DocxBorder {
+    const NONE: Self = Self {
+        width: 0.0,
+        stroke_width: 0.0,
+        space: 0.0,
+        color: 0,
+        pattern: DocxBorderPattern::Single,
+    };
+
     fn visual(self, geometry: Geometry) -> Visual {
         let visual = Visual::PaintedShape {
             geometry,
@@ -1472,6 +1480,7 @@ fn textbox_tight_wrap(value: &str) -> Option<TextboxTightWrap> {
 
 #[derive(Clone, Debug, Default)]
 struct ParagraphStyleProperties {
+    frame: FrameProperties,
     auto_hyphenation: Option<bool>,
     before: Option<f32>,
     after: Option<f32>,
@@ -1537,6 +1546,7 @@ struct ParagraphStyleProperties {
 
 impl ParagraphStyleProperties {
     fn overlay(&mut self, other: &Self) {
+        self.frame = other.frame.over(self.frame);
         if other.auto_hyphenation.is_some() {
             self.auto_hyphenation = other.auto_hyphenation;
         }
@@ -1925,8 +1935,50 @@ struct RubyCapture {
     raise: Option<f32>,
 }
 
+#[derive(Debug, Default)]
+struct DropdownField {
+    result: Option<usize>,
+    default: usize,
+    entries: usize,
+    text: Option<String>,
+    style: Option<TextStyle>,
+}
+
+fn read_dropdown(
+    fields: &mut [WordFieldState],
+    element: &str,
+    attributes: &[XmlAttribute<'_>],
+    style: Option<&TextStyle>,
+    part: &str,
+) -> Result<(), Diagnostic> {
+    let Some(field) = fields.last_mut().filter(|f| !f.separated) else {
+        return Ok(());
+    };
+    if element == "ddList" {
+        field.dropdown = Some(Box::new(DropdownField {
+            style: style.cloned(),
+            ..Default::default()
+        }));
+    } else if let Some(dropdown) = &mut field.dropdown {
+        let value = optional_attribute(attributes, "val", part)?;
+        match element {
+            "result" => dropdown.result = value.and_then(|v| v.parse().ok()),
+            "default" => dropdown.default = value.and_then(|v| v.parse().ok()).unwrap_or(0),
+            "listEntry" => {
+                if dropdown.entries == dropdown.result.unwrap_or(dropdown.default) {
+                    dropdown.text = value;
+                }
+                dropdown.entries += 1;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct WordFieldState {
+    dropdown: Option<Box<DropdownField>>,
     simple_depth: Option<usize>,
     paragraph_index: u32,
     locked: bool,
@@ -2225,6 +2277,7 @@ struct Paragraph {
 }
 
 struct InlineDrawingLayout {
+    text_baseline: Option<f32>,
     bounds: Vec<Option<Rect>>,
     height: f32,
 }
@@ -2250,8 +2303,105 @@ struct PageReference {
     end: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameProperties {
+    x_align: Option<TextAlign>,
+    x: Option<f32>,
+    y: Option<f32>,
+    width: Option<f32>,
+    bottom_aligned: Option<bool>,
+    relative_to_text: Option<bool>,
+    wrap: Option<FrameWrap>,
+    horizontal_space: Option<f32>,
+    vertical_space: Option<f32>,
+    exact_height: Option<bool>,
+    page_x: Option<bool>,
+}
+
+impl FrameProperties {
+    fn parse(a: &[XmlAttribute<'_>], part: &str) -> Result<Self, Diagnostic> {
+        let length =
+            |name| optional_signed_twips(a, name, part).map(|v| v.map(|n| n / TWIPS_PER_CSS_PIXEL));
+        // Some producers serialize an inactive frame with both extents zero in docDefaults.
+        if length("w")? == Some(0.0) && length("h")? == Some(0.0) {
+            return Ok(Self::default());
+        }
+        Ok(Self {
+            x_align: optional_attribute(a, "xAlign", part)?.as_deref().and_then(
+                |value| match value {
+                    "center" => Some(TextAlign::Center),
+                    "right" => Some(TextAlign::End),
+                    "left" => Some(TextAlign::Start),
+                    _ => None,
+                },
+            ),
+            x: length("x")?,
+            y: length("y")?,
+            width: length("w")?.map(|v| v.max(1.0)),
+            bottom_aligned: optional_attribute(a, "yAlign", part)?.map(|s| s == "bottom"),
+            relative_to_text: optional_attribute(a, "vAnchor", part)?.map(|s| s == "text"),
+            page_x: optional_attribute(a, "hAnchor", part)?.map(|s| s == "page"),
+            exact_height: optional_attribute(a, "hRule", part)?.map(|s| s == "exact"),
+            wrap: optional_attribute(a, "wrap", part)?
+                .as_deref()
+                .map(|s| frame_wrap(Some(s))),
+            horizontal_space: length("hSpace")?.map(|v| v.max(0.0)),
+            vertical_space: length("vSpace")?.map(|v| v.max(0.0)),
+        })
+    }
+    fn over(self, base: Self) -> Self {
+        Self {
+            x_align: self
+                .x_align
+                .or_else(|| self.x.is_none().then_some(base.x_align).flatten()),
+            x: self.x.or(base.x),
+            y: self.y.or(base.y),
+            width: self.width.or(base.width),
+            bottom_aligned: self.bottom_aligned.or(base.bottom_aligned),
+            relative_to_text: self.relative_to_text.or(base.relative_to_text),
+            wrap: self.wrap.or(base.wrap),
+            horizontal_space: self.horizontal_space.or(base.horizontal_space),
+            vertical_space: self.vertical_space.or(base.vertical_space),
+            exact_height: self.exact_height.or(base.exact_height),
+            page_x: self.page_x.or(base.page_x),
+        }
+    }
+    fn apply(self, current: Option<ParagraphFrame>) -> Option<ParagraphFrame> {
+        if current.is_none() && self.y.is_none() && self.bottom_aligned != Some(true) {
+            return None;
+        }
+        let base = current.unwrap_or_default();
+        Some(ParagraphFrame {
+            x_align: self
+                .x_align
+                .or_else(|| self.x.is_none().then_some(base.x_align).flatten()),
+            x: self.x.unwrap_or(base.x),
+            y: self.y.unwrap_or(base.y),
+            width: self.width.unwrap_or(base.width),
+            bottom_aligned: self.bottom_aligned.unwrap_or(base.bottom_aligned),
+            relative_to_text: self.relative_to_text.unwrap_or(base.relative_to_text),
+            wrap: self.wrap.unwrap_or(base.wrap),
+            horizontal_space: self.horizontal_space.unwrap_or(base.horizontal_space),
+            vertical_space: self.vertical_space.unwrap_or(base.vertical_space),
+            exact_height: self.exact_height.unwrap_or(base.exact_height),
+            page_x: self.page_x.unwrap_or(base.page_x),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct FrameFlow {
+    natural_height: f32,
+    height: f32,
+    after: f32,
+    occupies_space: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct ParagraphFrame {
+    x_align: Option<TextAlign>,
+    exact_height: bool,
+    page_x: bool,
     x: f32,
     y: f32,
     width: f32,
@@ -2884,6 +3034,7 @@ impl Paragraph {
     }
 
     fn apply_style(&mut self, style: &ParagraphStyleProperties, theme: &DocxTheme) {
+        self.frame = style.frame.apply(self.frame);
         if let Some(value) = style.before {
             self.before = value;
         }
@@ -3298,12 +3449,23 @@ impl Paragraph {
         (x, width)
     }
 
-    fn inline_drawing_layout(&self, width: f32) -> Option<InlineDrawingLayout> {
-        // This is Word's image-only paragraph flow. Mixed text, explicit VML
-        // coordinates and paragraph frames retain their separate positioning.
-        // This uses Word paragraph indents/alignment; other format adapters
-        // retain their own frame/anchor coordinate systems.
-        if !self.text.is_empty() || self.frame.is_some() || !self.page_breaks.is_empty() {
+    fn inline_drawing_layout(
+        &self,
+        width: f32,
+        font_metrics: &FontMetricTable,
+    ) -> Option<InlineDrawingLayout> {
+        let text_suffix = !self.text.is_empty();
+        if !self.page_breaks.is_empty() || (self.frame.is_some() && !text_suffix) {
+            return None;
+        }
+        if text_suffix
+            && (self.align != TextAlign::End
+                || self.text.contains(['\n', '\t'])
+                || self
+                    .drawings
+                    .iter()
+                    .any(|drawing| drawing.source_position != 0 || drawing.floating))
+        {
             return None;
         }
         let drawings = self
@@ -3326,10 +3488,26 @@ impl Paragraph {
             return None;
         }
         let mut layout = InlineDrawingLayout {
+            text_baseline: None,
             bounds: vec![None; self.drawings.len()],
             height: 0.0,
         };
         let line_end = (width - self.indent_right).max(self.first_line_start() + 1.0);
+        let suffix_width: f32 = self
+            .glyphs()
+            .enumerate()
+            .map(|(i, c)| self.character_width(i as u32, c, font_metrics))
+            .sum();
+        if text_suffix
+            && suffix_width
+                + drawings
+                    .iter()
+                    .map(|(_, d)| d.layout_width(width))
+                    .sum::<f32>()
+                > line_end - self.first_line_start()
+        {
+            return None;
+        }
         let mut first = 0;
         while first < drawings.len() {
             let start = if first == 0 {
@@ -3361,23 +3539,46 @@ impl Paragraph {
             }
             let offset = match self.align {
                 TextAlign::Center => (available - used) / 2.0,
-                TextAlign::End => available - used,
+                TextAlign::End => available - used - suffix_width,
                 _ => 0.0,
+            };
+            let line_height = if text_suffix {
+                height.max(self.effective_line_height(font_metrics))
+            } else {
+                height
+            };
+            // Inline pictures sit on the same alphabetic baseline as the text.
+            let baseline = if text_suffix {
+                let ascent = self
+                    .runs
+                    .iter()
+                    .map(|run| {
+                        let style = &run.style;
+                        let ascent_em = font_metrics
+                            .vertical_metrics_em(&style.font_family, style.italic, style.bold)
+                            .map_or(0.82, |[ascent, _, _]| ascent);
+                        style.font_size * ascent_em + style.baseline_shift
+                    })
+                    .fold(height, f32::max);
+                layout.text_baseline = Some(ascent);
+                ascent
+            } else {
+                height
             };
             for &(index, _) in &drawings[first..end] {
                 if let Some(bounds) = &mut layout.bounds[index] {
                     bounds.x += offset;
-                    bounds.y = layout.height + height - bounds.height;
+                    bounds.y = layout.height + baseline - bounds.height;
                 }
             }
-            layout.height += height;
+            layout.height += line_height;
             first = end;
         }
         Some(layout)
     }
 
-    fn inline_drawings_height(&self, width: f32) -> f32 {
-        self.inline_drawing_layout(width).map_or_else(
+    fn inline_drawings_height(&self, width: f32, font_metrics: &FontMetricTable) -> f32 {
+        self.inline_drawing_layout(width, font_metrics).map_or_else(
             || {
                 self.drawings
                     .iter()
@@ -4376,6 +4577,7 @@ struct Table {
 
 #[derive(Clone, Copy, Debug)]
 struct FloatingTablePosition {
+    y_relative_to_page: bool,
     align: TextAlign,
     x: Option<f32>,
     x_relative_to_page: bool,
@@ -4471,6 +4673,12 @@ impl Table {
             .map(|width| *width as f32)
             .sum::<f32>()
             / TWIPS_PER_CSS_PIXEL;
+        // A floating fixed-grid table may extend past the enclosing cell.
+        let available = if self.position.is_some() && self.fixed_layout {
+            available.max(grid_width)
+        } else {
+            available
+        };
         let fallback = if grid_width > 0.0 && self.preferred_width_fraction.is_none() {
             grid_width.min(available)
         } else {
@@ -7174,10 +7382,7 @@ fn parse_document_xml_with_styles(
                         if current_cell_mut(&mut table)
                             .is_some_and(|cell| cell.border_depth.is_some()) =>
                     {
-                        let border = Some(parse_docx_border(&attributes, theme, part)?.unwrap_or(DocxBorder {
-                            width: 0.0, stroke_width: 0.0, space: 0.0, color: 0,
-                            pattern: DocxBorderPattern::Single,
-                        }));
+                        let border = Some(parse_docx_border(&attributes, theme, part)?.unwrap_or(DocxBorder::NONE));
                         let cell = current_cell_mut(&mut table).ok_or_else(|| {
                             format_error(part, "DOCX cell parser state is inconsistent")
                         })?;
@@ -7269,6 +7474,7 @@ fn parse_document_xml_with_styles(
                                 .map(|value| value.unwrap_or(0) as f32 / TWIPS_PER_CSS_PIXEL)
                         };
                         let position = FloatingTablePosition {
+                            y_relative_to_page: optional_attribute(&attributes,"vertAnchor",part)?.as_deref()==Some("page"),
                             align,
                             x: optional_signed_twips(&attributes, "tblpX", part)?
                                 .map(|value| value / TWIPS_PER_CSS_PIXEL),
@@ -7314,6 +7520,7 @@ fn parse_document_xml_with_styles(
                             current.table.outer_border_width = Some(width);
                             current.table.outer_border_compound = Some(compound);
                         }
+                        let border = Some(border.unwrap_or(DocxBorder::NONE));
                         match local {
                             "top" => current.table.borders.top = border,
                             "right" => current.table.borders.right = border,
@@ -7656,6 +7863,9 @@ fn parse_document_xml_with_styles(
                             return Err(format_error(part, "nested DOCX non-display text is invalid"));
                         }
                         field_instruction_depth = (!empty).then_some(depth);
+                    }
+                    "ddList" | "result" | "default" | "listEntry" if !word_fields.is_empty() => {
+                        read_dropdown(&mut word_fields, local, &attributes, paragraph.as_ref().and_then(|p|p.run.as_ref()).map(|r|&r.style), part)?;
                     }
                     "fldSimple" | "fldChar" if paragraph.is_some() => {
                         let current = paragraph.as_mut().unwrap();
@@ -8056,34 +8266,8 @@ fn parse_document_xml_with_styles(
                                 ));
                             }
                         }
-                        let x = optional_signed_twips(&attributes, "x", part)?;
-                        let y = optional_signed_twips(&attributes, "y", part)?;
-                        let width = optional_signed_twips(&attributes, "w", part)?;
-                        let bottom_aligned = optional_attribute(&attributes, "yAlign", part)?
-                            .is_some_and(|value| value == "bottom");
-                        let relative_to_text = optional_attribute(&attributes, "vAnchor", part)?
-                            .is_some_and(|value| value == "text");
-                        let wrap = frame_wrap(optional_attribute(&attributes, "wrap", part)?.as_deref());
-                        let horizontal_space = optional_signed_twips(&attributes, "hSpace", part)?
-                            .unwrap_or(0.0).max(0.0) / TWIPS_PER_CSS_PIXEL;
-                        let vertical_space = optional_signed_twips(&attributes, "vSpace", part)?
-                            .unwrap_or(0.0).max(0.0) / TWIPS_PER_CSS_PIXEL;
-                        let frame = (y.is_some() || bottom_aligned).then(|| ParagraphFrame {
-                            x: x.unwrap_or(0.0) / TWIPS_PER_CSS_PIXEL,
-                            y: y.unwrap_or(0.0) / TWIPS_PER_CSS_PIXEL,
-                            width: width.map_or(0.0, |width| {
-                                (width / TWIPS_PER_CSS_PIXEL).max(1.0)
-                            }),
-                            bottom_aligned,
-                            relative_to_text,
-                            wrap,
-                            horizontal_space,
-                            vertical_space,
-                        });
-                        let current = paragraph.as_mut().ok_or_else(|| {
-                            format_error(part, "DOCX paragraph parser state is inconsistent")
-                        })?;
-                        current.paragraph.frame = frame;
+                        let current = paragraph.as_mut().unwrap();
+                        current.paragraph.frame = FrameProperties::parse(&attributes, part)?.apply(current.paragraph.frame);
                         if let Some(value) = optional_attribute(&attributes, "xAlign", part)? {
                             current.paragraph.align = match value.as_str() {
                                 "center" => TextAlign::Center,
@@ -8600,24 +8784,9 @@ fn parse_document_xml_with_styles(
                             .ok_or_else(|| {
                                 format_error(part, "DOCX drawing parser state is inconsistent")
                             })?;
-                        if width <= 0.0 || height <= 0.0 {
-                            drawing.drawing.omitted = true;
-                            if !zero_size_drawing_reported {
-                                diagnostics.push(
-                                    Diagnostic::warning(
-                                        DiagnosticCode::UnsupportedFeature,
-                                        Phase::Layout,
-                                        Fidelity::Omitted,
-                                        "zero-size DOCX drawings are omitted",
-                                    )
-                                    .in_part(part),
-                                );
-                                zero_size_drawing_reported = true;
-                            }
-                        } else {
-                            drawing.drawing.width = width;
-                            drawing.drawing.height = height;
-                        }
+                        drawing.drawing.width = width;
+                        drawing.drawing.height = height;
+
                     }
                     "docPr" | "cNvPr"
                         if paragraph
@@ -8902,11 +9071,8 @@ fn parse_document_xml_with_styles(
                             .ok_or_else(|| {
                                 format_error(part, "DOCX drawing parser state is inconsistent")
                             })?;
-                        drawing.drawing.omitted |= width <= 0.0 || height <= 0.0;
-                        if !drawing.drawing.omitted {
-                            drawing.drawing.width = width;
-                            drawing.drawing.height = height;
-                        }
+                        drawing.drawing.width = width;
+                        drawing.drawing.height = height;
                     }
                     "lnRef" | "fillRef"
                         if paragraph
@@ -9845,6 +10011,26 @@ fn parse_document_xml_with_styles(
                                 .ok_or_else(|| {
                                     format_error(part, "DOCX drawing parser state is inconsistent")
                                 })?;
+                            if drawing.drawing.width == 0.0 || drawing.drawing.height == 0.0 {
+                                let line = drawing.shape_preset.as_deref().is_some_and(|preset| {
+                                    preset == "line" || preset.contains("Connector")
+                                });
+                                if line && drawing.drawing.shape_geometry.is_some()
+                                    && drawing.drawing.width + drawing.drawing.height > 0.0
+                                {
+                                    // The path keeps its zero axis; its paint bounds include the stroke.
+                                    let stroke = drawing.drawing.shape_stroke_width.max(1.0);
+                                    if drawing.drawing.width == 0.0 { drawing.drawing.width = stroke; }
+                                    if drawing.drawing.height == 0.0 { drawing.drawing.height = stroke; }
+                                } else {
+                                    drawing.drawing.omitted = true;
+                                    if !zero_size_drawing_reported {
+                                        diagnostics.push(Diagnostic::warning(DiagnosticCode::UnsupportedFeature, Phase::Layout, Fidelity::Omitted,
+                                            "zero-size DOCX drawings are omitted").in_part(part));
+                                        zero_size_drawing_reported = true;
+                                    }
+                                }
+                            }
                             drawing.drawing.picture_clip = drawing.picture_geometry.geometry(Rect {
                                 x: 0.0, y: 0.0, width: drawing.drawing.width, height: drawing.drawing.height,
                             });
@@ -11666,6 +11852,7 @@ fn read_word_field(
             String::new()
         };
         fields.push(WordFieldState {
+            dropdown: None,
             simple_depth: simple.then_some(depth),
             paragraph_index: paragraph.index,
             hidden_result: false,
@@ -11702,6 +11889,19 @@ fn finish_word_field(
     let Some(field) = fields.pop() else {
         return Ok(());
     };
+    if field.result_start == paragraph.text_length
+        && field.paragraph_index == paragraph.index
+        && field
+            .instruction
+            .trim()
+            .eq_ignore_ascii_case("FORMDROPDOWN")
+        && !fields.iter().any(|parent| !parent.separated)
+        && let Some(dropdown) = &field.dropdown
+        && let Some(value) = &dropdown.text
+    {
+        paragraph.append_with_theme(value, dropdown.style.as_ref().or(style), theme, part)?;
+        return Ok(());
+    }
     let kind = dynamic_field_kind(&field.instruction);
     if let Some(kind @ (DynamicFieldKind::Page | DynamicFieldKind::PageCount)) = kind {
         if field.paragraph_index != paragraph.index || field.result_start > paragraph.text_length {
@@ -12337,13 +12537,7 @@ fn parse_styles_xml(
                                 .entry(condition.clone())
                                 .or_default()
                                 .borders;
-                            let border = Some(border.unwrap_or(DocxBorder {
-                                color: 0,
-                                width: 0.0,
-                                stroke_width: 0.0,
-                                space: 0.0,
-                                pattern: DocxBorderPattern::Single,
-                            }));
+                            let border = Some(border.unwrap_or(DocxBorder::NONE));
                             match local {
                                 "top" => borders.top = border,
                                 "right" => borders.right = border,
@@ -12373,6 +12567,7 @@ fn parse_styles_xml(
                                 properties.outer_border_width = Some(width);
                                 properties.outer_border_compound = Some(compound);
                             }
+                            let border = Some(border.unwrap_or(DocxBorder::NONE));
                             match local {
                                 "top" => properties.borders.top = border,
                                 "right" => properties.borders.right = border,
@@ -12389,6 +12584,13 @@ fn parse_styles_xml(
                                 properties.bottom_border_width = Some(width);
                                 properties.bottom_border_compound = Some(compound);
                             }
+                        }
+                    }
+                    "framePr" => {
+                        if let Some(properties) = style_paragraph_properties_mut(
+                            &mut style, &mut styles.defaults, default_paragraph_properties_depth.is_some(),
+                        ) {
+                            properties.frame = FrameProperties::parse(&attributes, part)?;
                         }
                     }
                     "contextualSpacing" => {
@@ -14428,6 +14630,15 @@ fn parse_story_collection_xml_with_styles(
                     "instrText" | "delInstrText" if paragraph.is_some() => {
                         instruction_depth = (!empty).then_some(depth)
                     }
+                    "ddList" | "result" | "default" | "listEntry" if !word_fields.is_empty() => {
+                        read_dropdown(
+                            &mut word_fields,
+                            local,
+                            &attributes,
+                            run.as_ref().map(|r| &r.style),
+                            part,
+                        )?;
+                    }
                     "fldSimple" | "fldChar" if paragraph.is_some() => {
                         read_word_field(
                             &mut word_fields,
@@ -15224,7 +15435,7 @@ struct Layout<'a> {
     previous_paragraph_after: f32,
     previous_paragraph_style_id: Option<String>,
     // Natural and adjusted stack heights keep page-edge fallback independent of prior avoidance.
-    frame_offsets: HashMap<(u32, u32, u32), (f32, f32)>,
+    frame_offsets: HashMap<(u32, u32, u32), FrameFlow>,
     floating_wrap_regions: Vec<Rect>,
     pending_drop_cap: Option<Paragraph>,
     layout_clamp_reported: bool,
@@ -16731,7 +16942,7 @@ impl Layout<'_> {
 
     fn story_paragraph_height(&self, paragraph: &Paragraph, width: f32, region_height: f32) -> f32 {
         let line_height = paragraph.effective_line_height(self.font_metrics);
-        if let Some(layout) = paragraph.inline_drawing_layout(width) {
+        if let Some(layout) = paragraph.inline_drawing_layout(width, self.font_metrics) {
             return layout.height.max(line_height);
         }
         let text_height =
@@ -16871,7 +17082,7 @@ impl Layout<'_> {
                 None,
                 &story.part,
             )?;
-            let inline_layout = paragraph.inline_drawing_layout(paragraph_width);
+            let inline_layout = paragraph.inline_drawing_layout(paragraph_width, self.font_metrics);
             for (drawing_index, drawing) in paragraph.drawings.iter().enumerate() {
                 if drawing.omitted {
                     continue;
@@ -17240,7 +17451,7 @@ impl Layout<'_> {
                         as f32
                         * line_height;
                     let drawing_height = paragraph
-                        .inline_drawing_layout(page.content_width())
+                        .inline_drawing_layout(page.content_width(), self.font_metrics)
                         .map_or_else(
                             || {
                                 paragraph
@@ -17485,7 +17696,7 @@ impl Layout<'_> {
                         as f32
                         * line_height;
                     let drawing_height = paragraph
-                        .inline_drawing_layout(flow.page.content_width())
+                        .inline_drawing_layout(flow.page.content_width(), self.font_metrics)
                         .map_or_else(
                             || {
                                 paragraph
@@ -17556,7 +17767,8 @@ impl Layout<'_> {
                         None,
                         &story.part,
                     )?;
-                    let inline_layout = paragraph.inline_drawing_layout(flow.page.content_width());
+                    let inline_layout = paragraph
+                        .inline_drawing_layout(flow.page.content_width(), self.font_metrics);
                     for (drawing_index, drawing) in paragraph.drawings.iter().enumerate() {
                         if drawing.omitted {
                             continue;
@@ -17940,6 +18152,22 @@ impl Layout<'_> {
     }
 
     fn paragraph(&mut self, mut paragraph: Paragraph, next_height: f32) -> Result<(), Diagnostic> {
+        if let Some(frame) = &mut paragraph.frame
+            && let Some(align) = frame.x_align
+            && frame.width > 0.0
+        {
+            let (origin, available) = if frame.page_x {
+                (0.0, self.page.width)
+            } else {
+                (self.column_x(), self.column_width())
+            };
+            frame.x = origin
+                + match align {
+                    TextAlign::Center => (available - frame.width) / 2.0,
+                    TextAlign::End => available - frame.width,
+                    _ => 0.0,
+                };
+        }
         if paragraph.paragraph_mark_style.hidden
             && paragraph.text.is_empty()
             && paragraph.drawings.is_empty()
@@ -18279,24 +18507,20 @@ impl Layout<'_> {
                 .ok_or_else(|| format_error(&self.part, "DOCX paragraph frame is missing"))?;
             let frame_y = frame.y_from(self.cursor_y);
             let frame_key = (frame.x.to_bits(), frame_y.to_bits(), frame.width.to_bits());
-            let mut frame_offset = if paragraph.suppress_overlap {
+            let flow = if paragraph.suppress_overlap {
                 self.frame_offsets
                     .get(&frame_key)
-                    .map(|offsets| offsets.1)
-                    .unwrap_or(0.0)
+                    .copied()
+                    .unwrap_or_default()
             } else {
-                0.0
+                FrameFlow::default()
             };
+            let mut frame_offset = flow.height;
+            let natural_offset = flow.natural_height;
+            paragraph.before =
+                super::collapsed_paragraph_space_before(paragraph.before, flow.after);
             let height = (lines as f32 * line_height).max(line_height);
             let mut y = frame_y + frame_offset + paragraph.before;
-            let natural_offset = if paragraph.suppress_overlap {
-                self.frame_offsets
-                    .get(&frame_key)
-                    .map(|offsets| offsets.0)
-                    .unwrap_or(0.0)
-            } else {
-                0.0
-            };
             let unadjusted_y = frame_y + natural_offset + paragraph.before;
             if paragraph.suppress_overlap {
                 // Frames with different anchors or widths can still collide after
@@ -18311,7 +18535,8 @@ impl Layout<'_> {
                 let mut occupied = self
                     .frame_offsets
                     .iter()
-                    .map(|(&(x, y, width), &(_, height))| Rect {
+                    .filter(|(key, flow)| **key != frame_key && flow.occupies_space)
+                    .map(|(&(x, y, width), flow)| Rect {
                         x: f32::from_bits(x),
                         y: f32::from_bits(y),
                         width: if f32::from_bits(width) > 0.0 {
@@ -18319,7 +18544,7 @@ impl Layout<'_> {
                         } else {
                             fallback_width
                         },
-                        height,
+                        height: flow.height,
                     })
                     .collect::<Vec<_>>();
                 occupied.sort_unstable_by(|left, right| left.y.total_cmp(&right.y));
@@ -18393,10 +18618,17 @@ impl Layout<'_> {
             if paragraph.suppress_overlap {
                 self.frame_offsets.insert(
                     frame_key,
-                    (
-                        natural_offset + paragraph.before + height + paragraph.after,
-                        frame_offset + paragraph.before + height + paragraph.after,
-                    ),
+                    FrameFlow {
+                        natural_height: natural_offset
+                            + paragraph.before
+                            + height
+                            + paragraph.after,
+                        height: frame_offset + paragraph.before + height + paragraph.after,
+                        after: paragraph.after,
+                        occupies_space: flow.occupies_space
+                            || !frame.exact_height
+                            || paragraph.has_visible_payload(),
+                    },
                 );
             }
             self.push_paragraph_drawings(&paragraph)?;
@@ -18510,6 +18742,9 @@ impl Layout<'_> {
                 super::word_drop_cap_bounds(x, y, width, lines, line_height, space, in_margin);
             drop_cap_bottom = Some((self.unit_index, y + height));
             cap.frame = Some(ParagraphFrame {
+                x_align: None,
+                exact_height: false,
+                page_x: false,
                 x: bounds.x,
                 y: bounds.y,
                 width: bounds.width,
@@ -18943,7 +19178,7 @@ impl Layout<'_> {
     }
 
     fn push_paragraph_drawings(&mut self, paragraph: &Paragraph) -> Result<(), Diagnostic> {
-        let inline_layout = paragraph.inline_drawing_layout(self.column_width());
+        let inline_layout = paragraph.inline_drawing_layout(self.column_width(), self.font_metrics);
         let mut inline_row_bottom = 0.0;
         let mut inline_origin_y = self.cursor_y;
         for (drawing_index, drawing) in paragraph.drawings.iter().enumerate() {
@@ -19274,7 +19509,7 @@ impl Layout<'_> {
                                 self.font_metrics,
                             ) as f32
                                 * paragraph.effective_line_height(self.font_metrics))
-                            .max(paragraph.inline_drawings_height(width))
+                            .max(paragraph.inline_drawings_height(width, self.font_metrics))
                             + paragraph.after,
                         paragraph.after,
                     ),
@@ -22156,7 +22391,7 @@ impl Layout<'_> {
         let text_y = (y + paragraph.before).min(bottom);
         let text_height = lines as f32 * line_height;
         let height = text_height
-            .max(paragraph.inline_drawings_height(width))
+            .max(paragraph.inline_drawings_height(width, self.font_metrics))
             .min((bottom - text_y).max(0.0));
         if height > 0.0 && !paragraph.text.is_empty() {
             let stable_id = format!("{parent_stable_id}:paragraph:{block_index}");
@@ -22292,7 +22527,7 @@ impl Layout<'_> {
         let story_group =
             story.is_some() && self.objects[parent_numeric_id as usize].kind == ObjectKind::Group;
         let mut inline_y = y;
-        let inline_layout = paragraph.inline_drawing_layout(maximum_width);
+        let inline_layout = paragraph.inline_drawing_layout(maximum_width, self.font_metrics);
         for (drawing_index, drawing) in paragraph.drawings.iter().enumerate() {
             if drawing.omitted {
                 continue;
@@ -22814,7 +23049,7 @@ impl Layout<'_> {
                                 inner_width,
                                 nested_width,
                             );
-                            paragraph_y = self.push_contained_table(
+                            let nested_bottom = self.push_contained_table(
                                 nested,
                                 paragraph_index,
                                 nested_x,
@@ -22829,6 +23064,9 @@ impl Layout<'_> {
                                 story,
                                 text_orientation,
                             )?;
+                            if nested.position.is_none() {
+                                paragraph_y = nested_bottom;
+                            }
                         }
                     }
                 }
@@ -24875,7 +25113,7 @@ impl Layout<'_> {
                             let nested_width = nested.nested_layout_width(inner_width);
                             let nested_x =
                                 nested.aligned_x(x + cell_margins.left, inner_width, nested_width);
-                            paragraph_y = self.push_contained_table(
+                            let nested_bottom = self.push_contained_table(
                                 &nested,
                                 block_index,
                                 nested_x,
@@ -24890,6 +25128,10 @@ impl Layout<'_> {
                                 None,
                                 TextOrientation::Horizontal,
                             )?;
+                            if nested.position.is_none() {
+                                paragraph_y = nested_bottom;
+                            }
+
                             continue;
                         }
                     };
@@ -24981,11 +25223,14 @@ impl Layout<'_> {
                         let object = &mut self.objects[id as usize];
                         object.bounds.x = x + cell_margins.left + paragraph.layout_origin();
                         object.bounds.width = text_width;
-                        let drawing_y = if paragraph.text.is_empty()
-                            && paragraph
-                                .drawings
-                                .iter()
-                                .any(|drawing| !drawing.omitted && !drawing.floating)
+                        let drawing_y = if paragraph
+                            .inline_drawing_layout(inner_width, self.font_metrics)
+                            .is_some()
+                            || (paragraph.text.is_empty()
+                                && paragraph
+                                    .drawings
+                                    .iter()
+                                    .any(|drawing| !drawing.omitted && !drawing.floating))
                         {
                             text_y
                         } else {
@@ -25020,7 +25265,36 @@ impl Layout<'_> {
     fn table(&mut self, mut table: Table) -> Result<(), Diagnostic> {
         self.previous_paragraph_after = 0.0;
         self.previous_paragraph_style_id = None;
-        let position = table.position;
+        let position = table.position.or_else(|| {
+            let mut paragraphs = table
+                .rows
+                .iter()
+                .flat_map(|r| &r.cells)
+                .flat_map(|cell| &cell.blocks)
+                .filter_map(|block| match block {
+                    Block::Paragraph(p) => Some(p),
+                    Block::Table(_) => None,
+                });
+            let frame = paragraphs.next()?.frame?;
+            (frame.page_x
+                && !frame.relative_to_text
+                && frame.wrap == FrameWrap::NotBeside
+                && paragraphs.all(|p| p.frame == Some(frame)))
+            .then_some(FloatingTablePosition {
+                align: TextAlign::Start,
+                x: Some(frame.x),
+                x_relative_to_page: true,
+                y: frame.y,
+                y_relative_to_page: true,
+                bottom_aligned: frame.bottom_aligned,
+                distances: CellMargins {
+                    top: 0.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                    right: 0.0,
+                },
+            })
+        });
         for paragraph in table
             .rows
             .iter_mut()
@@ -25141,6 +25415,10 @@ impl Layout<'_> {
             let maximum_y = (self.body_bottom - floating_height).max(self.page.margin_top);
             if position.bottom_aligned {
                 maximum_y
+            } else if position.y_relative_to_page {
+                position
+                    .y
+                    .clamp(0.0, (self.page.height - floating_height).max(0.0))
             } else {
                 (self.cursor_y + position.y).clamp(self.page.margin_top, maximum_y)
             }
@@ -25443,7 +25721,7 @@ impl Layout<'_> {
             .unit_index
             .ok_or_else(|| format_error(&self.part, "DOCX layout has no active page"))?;
         let mut drawing_y = y;
-        let inline_layout = paragraph.inline_drawing_layout(maximum_width);
+        let inline_layout = paragraph.inline_drawing_layout(maximum_width, self.font_metrics);
         for (drawing_index, drawing) in paragraph.drawings.iter().enumerate() {
             if drawing.omitted {
                 continue;
@@ -25657,9 +25935,21 @@ fn paragraph_visual(
     // leading, and must not be added again by the renderer or by run shifts.
     let text_baseline = paragraph
         .equation_line_metrics(range_start, range_end, font_metrics)
-        .map_or(0.0, |(height, baseline)| {
-            baseline + ((line_height - height) / 2.0).max(0.0)
-        });
+        .map(|(height, baseline)| baseline + ((line_height - height) / 2.0).max(0.0))
+        .or_else(|| {
+            if paragraph.align != TextAlign::End
+                || paragraph.drawings.is_empty()
+                || paragraph.text.is_empty()
+                || range_start != 0
+                || range_end != paragraph.text_length
+            {
+                return None;
+            }
+            paragraph
+                .inline_drawing_layout(width, font_metrics)?
+                .text_baseline
+        })
+        .unwrap_or(0.0);
     let expanded_minimum = matches!(paragraph.line_height, Some(LineHeight::AtLeast(_)))
         && line_height > natural_line_height
         && text_baseline == 0.0;
@@ -26446,26 +26736,27 @@ fn measure_cell_content_height(
     width: f32,
     font_metrics: &FontMetricTable,
 ) -> Result<f32, Diagnostic> {
-    cell.blocks
-        .iter()
-        .enumerate()
-        .try_fold(0.0, |height, (index, block)| {
-            let block_height = match block {
-                Block::Paragraph(paragraph) => {
-                    if cell.hides_end_marker(index, paragraph) {
-                        0.0
-                    } else {
-                        paragraph.before
-                            + measure_cell_paragraph_height(paragraph, width, font_metrics)
-                            + paragraph.after
-                    }
+    let mut flow = 0.0;
+    let mut bottom = 0.0_f32;
+    for (index, block) in cell.blocks.iter().enumerate() {
+        match block {
+            Block::Paragraph(paragraph) if !cell.hides_end_marker(index, paragraph) => {
+                flow += paragraph.before
+                    + measure_cell_paragraph_height(paragraph, width, font_metrics)
+                    + paragraph.after;
+            }
+            Block::Table(table) => {
+                let height =
+                    table.measured_height(table.nested_layout_width(width), font_metrics)?;
+                bottom = bottom.max(flow + height);
+                if table.position.is_none() {
+                    flow += height;
                 }
-                Block::Table(table) => {
-                    table.measured_height(table.nested_layout_width(width), font_metrics)?
-                }
-            };
-            Ok(height + block_height)
-        })
+            }
+            _ => {}
+        }
+    }
+    Ok(bottom.max(flow))
 }
 
 fn measure_cell_paragraph_height(
@@ -26481,7 +26772,10 @@ fn measure_cell_paragraph_height(
     let text_height =
         measure_paragraph_lines(paragraph, paragraph.layout_width(width), font_metrics) as f32
             * paragraph.effective_line_height(font_metrics);
-    let drawing_height = paragraph.inline_drawings_height(width);
+    if let Some(layout) = paragraph.inline_drawing_layout(width, font_metrics) {
+        return text_height.max(layout.height);
+    }
+    let drawing_height = paragraph.inline_drawings_height(width, font_metrics);
     // An inline-only paragraph uses the image as its line, not an extra empty text line.
     if paragraph.text.is_empty() {
         text_height.max(drawing_height)

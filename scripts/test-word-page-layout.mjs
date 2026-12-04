@@ -172,3 +172,69 @@ for (const browserType of [chromium, webkit]) {
     assert.deepEqual(errors, []);
   });
 }
+
+// The first section retains the supplied standard's frame styles, nested table,
+// inline logo pictures, form fields and connectors. Positions are in CSS px
+// on the 794 px wide page exported by Word.
+for (const browserType of [chromium, webkit]) {
+  test(`${browserType.name()} lays out the supplied standard cover`, async t => {
+    const browser = await browserType.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1400, height: 1250 } });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    page.on("console", message => { if (message.type() === "error") errors.push(message.text()); });
+    await page.goto(new URL("examples/viewer.html?fixture=word-framed-standard-cover.docx", url).href);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === "true");
+    const viewer = page.locator("#viewer");
+    await viewer.locator('[data-interaction-mode="text"]').click();
+    const cover = viewer.locator('.stage');
+    await cover.locator(".text-layer-fragment").first().waitFor();
+    const { fragments, rules, logoBottom } = await cover.evaluate(surface => {
+      const pageBox = surface.getBoundingClientRect();
+      const scale = 794 / pageBox.width;
+      const fragments = [...surface.querySelectorAll(".text-layer-fragment")].map(el => {
+        const rect = el.getBoundingClientRect();
+        return { text: el.textContent, x: (rect.x - pageBox.x) * scale, y: (rect.y - pageBox.y) * scale };
+      });
+      const canvas = surface.querySelector("canvas");
+      const ctx = canvas.getContext("2d");
+      const ratio = canvas.width / 794;
+      function ink(x, y, w, h) {
+        const { data } = ctx.getImageData(Math.round(x * ratio), Math.round(y * ratio),
+          Math.ceil(w * ratio), Math.ceil(h * ratio));
+        let inkPixels = 0;
+        for (let i = 0; i < data.length; i += 4) if (data[i + 3] > 128 && data[i] < 180) inkPixels++;
+        return inkPixels / (data.length / 4);
+      }
+      function bottomOfInk(x, width) {
+        for (let y = 151; y >= 80; y--) if (ink(x, y, width, 1) > .06) return y;
+        return null;
+      }
+      return { fragments, rules: [283, 971].map(y => ink(100, y - 2, 630, 5)),
+        logoBottom: [bottomOfInk(346, 45), bottomOfInk(393, 18), bottomOfInk(419, 270)] };
+    });
+    function near(text, x, y, dx = 10, dy = 10) {
+      assert.ok(fragments.some(f => f.text === text && Math.abs(f.x - x) <= dx && Math.abs(f.y - y) <= dy),
+        `Expected "${text}" near (${x}, ${y}), found ${JSON.stringify(fragments.filter(f => f.text === text))}`);
+    }
+    near("ICS", 91, 40);
+    near("CCS", 91, 62);
+    near("点击此处添加", 125, 40);
+    near("点击此处添加", 125, 62);
+    assert.ok(fragments.some(f => f.text === "ICCOA" && Math.abs(f.x - 416) < 12));
+    assert.ok(logoBottom.every(y => y !== null && Math.abs(y - 135) <= 6),
+      `Expected the two pictures and ICCOA to share Word's baseline: ${logoBottom}`);
+    near("智慧车联开放联盟团体标准", 87, 157);
+    near("T/ICCOA", 550, 219, 15);
+    near("数字钥匙", 165, 436, 10, 12);
+    near("部分：两轮车钥匙", 390, 436, 12, 12);
+    near("Digital", 276, 504);
+    near("草案版次选择", 368, 634);
+    near("在提交反馈意见时，请将您知道的相关专利连同支持性文件一并附上。", 195, 731, 10, 16);
+    near("智慧车联开放联", 290, 997, 12, 12);
+    near("实施", 701, 950);
+    assert.ok(rules.every(value => value > .07), `Missing horizontal rules: ${rules}`);
+    assert.deepEqual(errors, []);
+  });
+}

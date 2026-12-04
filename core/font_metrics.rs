@@ -346,6 +346,17 @@ impl FontMetricTable {
         })
     }
 
+    pub fn vertical_metrics_em(&self, family: &str, italic: bool, bold: bool) -> Option<[f32; 3]> {
+        self.family_faces(family)?
+            .get(&FontFaceKey {
+                style: u8::from(italic),
+                weight: if bold { 700 } else { 400 },
+                stretch: NORMAL_STRETCH,
+                size_bits: 0,
+            })?
+            .vertical_metrics
+    }
+
     pub fn point_rounded_line_height(
         &self,
         family: &str,
@@ -353,15 +364,7 @@ impl FontMetricTable {
         bold: bool,
         size: f32,
     ) -> Option<f32> {
-        let faces = self.family_faces(family)?;
-        let key = FontFaceKey {
-            style: u8::from(italic),
-            weight: if bold { 700 } else { 400 },
-            stretch: NORMAL_STRETCH,
-            size_bits: 0,
-        };
-        let metrics = faces.get(&key)?;
-        let [ascent, descent, _] = metrics.vertical_metrics?;
+        let [ascent, descent, _] = self.vertical_metrics_em(family, italic, bold)?;
         let height = self.line_height_em(family, italic, bold, 1.0)?;
         let leading = (height - ascent - descent).max(0.0);
         // NSFont rounds ascender, descender and leading separately in points.
