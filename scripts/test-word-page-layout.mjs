@@ -238,3 +238,85 @@ for (const browserType of [chromium, webkit]) {
     assert.deepEqual(errors, []);
   });
 }
+
+for (const browserType of [chromium, webkit]) {
+  test(`${browserType.name()} keeps the standard's glossary below its introduction`, async t => {
+    const browser = await browserType.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1400, height: 1250 } });
+    await page.goto(new URL("examples/viewer.html?fixture=word-anchored-glossary.docx", url).href);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === "true");
+    const viewer = page.locator("#viewer");
+    await viewer.locator('[data-interaction-mode="text"]').click();
+    const sheet = viewer.locator(".stage, .continuous-page[data-unit-index='0']").filter({ has: page.locator(".text-layer-fragment") }).first();
+    await sheet.waitFor();
+    const lines = await sheet.locator(".text-layer-fragment").evaluateAll(elements => elements.map(el => {
+      const { top, bottom, left } = el.getBoundingClientRect();
+      return { text: el.textContent.trim(), top, bottom, left };
+    }));
+    const find = text => {
+      const fragment = lines.find(f => f.text === text);
+      assert.ok(fragment, `Missing text fragment "${text}"`);
+      return fragment;
+    };
+    for (const [number, heading] of [["3", "术语和定义"], ["4", "缩略语与符号"]]) {
+      const title = find(heading);
+      assert.ok(lines.some(f => f.text === number && f.left < title.left && Math.abs(f.top - title.top) < 5),
+        `Incorrect chapter number for ${heading}`);
+    }
+    find("3.1");
+    const intro = find("以下缩略语适用于本文件：");
+    const first = find("API");
+    assert.ok(find("缩略语与符号").bottom < intro.top && intro.bottom <= first.top + 1,
+      "The introduction must fit on one line above the table");
+    const terms = ["API", "App", "BLE", "CA", "CSR", "DKF", "MTU", "NFC", "RKE", "RPA", "RSSI", "SE", "TEE", "SAR", "UWB"];
+    const rows = terms.map(term => {
+      const row = lines.find(f => f.text === term && f.top >= first.top && Math.abs(f.left - first.left) < 2);
+      assert.ok(row, `Missing glossary entry ${term}`);
+      return row;
+    });
+    assert.ok(rows.every((row, i) => i === 0 || row.top > rows[i - 1].top + 5));
+    const nextHeading = lines.find(f => f.text === "系统架构及功能要求");
+    if (nextHeading) {
+      assert.ok(rows.at(-1).bottom < nextHeading.top);
+    } else {
+      await viewer.evaluate(element => element.reveal({ kind: "unit", unitIndex: 1 }));
+      const nextPage = viewer.locator('.continuous-page[data-unit-index="1"]');
+      await nextPage.getByText("系统架构及功能要求", { exact: true }).first().waitFor({ state: "attached" });
+    }
+  });
+}
+
+test("a text-anchored glossary that cannot fit moves with its anchor paragraph", async t => {
+  const entries = readZipEntries(await readFile(new URL("../tests/fixtures/word-anchored-glossary.docx", import.meta.url)));
+  // Change only the bottom margin to exercise the same source table near a page boundary.
+  const shorter = writeZipEntries(entries.map(entry => entry.name !== "word/document.xml" ? entry : {
+    ...entry, data: new TextEncoder().encode(new TextDecoder().decode(entry.data)
+      .replace('w:bottom="1134"', 'w:bottom="3400"')),
+  }));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route("**/tests/fixtures/short-glossary.docx", route => route.fulfill({ body: Buffer.from(shorter) }));
+  await page.goto(new URL("examples/viewer.html?fixture=short-glossary.docx", url).href);
+  await page.waitForFunction(() => document.documentElement.dataset.ready === "true");
+  const pages = await page.evaluate(async () => {
+    const { createOfficeEngine } = await import("/dist/engine.js");
+    const engine = await createOfficeEngine();
+    try {
+      const doc = await engine.open(new Uint8Array(await (await fetch("/tests/fixtures/short-glossary.docx")).arrayBuffer()));
+      try {
+        const pages = [];
+        for (let i = 0; i < doc.info.units.length; i++) {
+          pages.push((await doc.listObjects({ unitIndex: i })).filter(o => o.text).map(o => ({ text: o.text, ...o.bounds })));
+        }
+        return pages;
+      } finally { await doc.close(); }
+    } finally { await engine.close(); }
+  });
+  assert.ok(pages[0].some(o => o.text === "缩略语与符号"));
+  assert.ok(!pages[0].some(o => o.text === "API"));
+  const intro = pages[1]?.find(o => o.text === "以下缩略语适用于本文件：");
+  const first = pages[1]?.find(o => o.text === "API");
+  assert.ok(intro && first && intro.y + intro.height <= first.y);
+});

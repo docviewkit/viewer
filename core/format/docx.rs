@@ -1513,7 +1513,8 @@ struct ParagraphStyleProperties {
     snap_to_grid: Option<bool>,
     auto_space_de: Option<bool>,
     auto_space_dn: Option<bool>,
-    numbering: Option<Option<NumberingRef>>,
+    numbering_id: Option<u32>,
+    numbering_level: Option<u32>,
     // Word styles merge tabs by position; None retains an inherited-tab deletion.
     tab_stops: Vec<(f32, Option<TextTabStop>)>,
     fill: Option<Paint>,
@@ -1639,9 +1640,8 @@ impl ParagraphStyleProperties {
         if other.auto_space_dn.is_some() {
             self.auto_space_dn = other.auto_space_dn;
         }
-        if other.numbering.is_some() {
-            self.numbering = other.numbering;
-        }
+        self.numbering_id = other.numbering_id.or(self.numbering_id);
+        self.numbering_level = other.numbering_level.or(self.numbering_level);
         for &(position, stop) in &other.tab_stops {
             self.tab_stops.retain(|&(existing, _)| existing != position);
             self.tab_stops.push((position, stop));
@@ -3131,8 +3131,14 @@ impl Paragraph {
         if let Some(value) = style.auto_space_dn {
             self.auto_space_dn = value;
         }
-        if let Some(value) = style.numbering {
-            self.numbering = value;
+        if let Some(number_id) = style.numbering_id {
+            self.numbering = (number_id != 0).then_some(NumberingRef {
+                number_id,
+                level: style.numbering_level.unwrap_or(0),
+            });
+        } else if let (Some(numbering), Some(level)) = (&mut self.numbering, style.numbering_level)
+        {
+            numbering.level = level;
         }
         for &(position, stop) in &style.tab_stops {
             self.tab_stops
@@ -3927,6 +3933,41 @@ impl Styles {
             .or(self.default_style_id.as_deref())
             .map(str::to_owned);
         paragraph.apply_style(&self.properties_for(style_id), theme);
+    }
+
+    fn start_paragraph(
+        &self,
+        style_id: Option<&str>,
+        paragraph: &mut Paragraph,
+        table: Option<&TableState>,
+        theme: &DocxTheme,
+    ) {
+        let style_id = style_id.filter(|id| self.definitions.contains_key(*id));
+        // Normal is the default for an unstyled paragraph. Named styles inherit
+        // from docDefaults and their own basedOn chain, which may exclude Normal.
+        if style_id.is_none() {
+            self.apply(None, paragraph, theme);
+        }
+        if let Some(table) = table {
+            paragraph.apply_style(&table.table.paragraph_style, theme);
+            if let Some(row) = &table.row {
+                let column = row
+                    .row
+                    .cells
+                    .iter()
+                    .map(|cell| cell.grid_span as usize)
+                    .sum();
+                let conditional = table.table.conditional_cell_style(
+                    row.row.index as usize,
+                    column,
+                    row.first_row,
+                );
+                paragraph.apply_style(&conditional.paragraph, theme);
+            }
+        }
+        if style_id.is_some() {
+            self.apply(style_id, paragraph, theme);
+        }
     }
 
     fn apply_character(&self, style_id: &str, style: &mut TextStyle, theme: &DocxTheme) {
@@ -6140,6 +6181,7 @@ fn parse_document_xml_with_styles(
     let mut body_seen = false;
     let mut background = None;
     let mut paragraph: Option<ParagraphState> = None;
+    let mut pending_paragraph_style = false;
     let mut math: Option<MathState> = None;
     let mut table = Vec::new();
     let mut section = None;
@@ -6860,6 +6902,11 @@ fn parse_document_xml_with_styles(
                     return Ok(());
                 }
 
+                if pending_paragraph_style && !matches!(local, "pPr" | "pStyle")
+                    && let Some(current) = &mut paragraph {
+                    styles.start_paragraph(None, &mut current.paragraph, table.last(), theme);
+                    pending_paragraph_style = false;
+                }
                 if local == "ruby" && ruby.is_none() && !empty
                     && let Some(current) = paragraph.as_mut()
                 {
@@ -7771,14 +7818,9 @@ fn parse_document_xml_with_styles(
                         let paragraph_id = optional_attribute(&attributes, "paraId", part)?
                             .filter(|value| !value.is_empty());
                         let mut parsed_paragraph = Paragraph::new(paragraph_count, paragraph_id);
-                        styles.apply(None, &mut parsed_paragraph, theme);
-                        if let Some(table) = table.last() {
-                            parsed_paragraph.apply_style(&table.table.paragraph_style, theme);
-                            if let Some(row) = &table.row {
-                                let column = row.row.cells.iter().map(|cell| cell.grid_span as usize).sum();
-                                let conditional = table.table.conditional_cell_style(row.row.index as usize, column, row.first_row);
-                                parsed_paragraph.apply_style(&conditional.paragraph, theme);
-                            }
+                        pending_paragraph_style = !empty;
+                        if empty {
+                            styles.start_paragraph(None, &mut parsed_paragraph, table.last(), theme);
                         }
                         let state = ParagraphState {
                             depth,
@@ -8025,7 +8067,8 @@ fn parse_document_xml_with_styles(
                         let current = paragraph.as_mut().ok_or_else(|| {
                             format_error(part, "DOCX paragraph parser state is inconsistent")
                         })?;
-                        styles.apply(Some(&style_id), &mut current.paragraph, theme);
+                        styles.start_paragraph(Some(&style_id), &mut current.paragraph, table.last(), theme);
+                        pending_paragraph_style = false;
                     }
                     "contextualSpacing" if paragraph.is_some() => {
                         let enabled =
@@ -10138,6 +10181,10 @@ fn parse_document_xml_with_styles(
                                     )
                                 })?
                                 .paragraph;
+                            if pending_paragraph_style {
+                                styles.start_paragraph(None, &mut finished, table.last(), theme);
+                                pending_paragraph_style = false;
+                            }
                             if finished.math_only {
                                 finished.align = TextAlign::Center;
                             }
@@ -12037,7 +12084,6 @@ struct StyleState {
     paragraph_properties_depth: Option<usize>,
     run_properties_depth: Option<usize>,
     paragraph_border_depth: Option<usize>,
-    numbering_level: u32,
     table_properties_depth: Option<usize>,
     table_cell_margin_depth: Option<usize>,
     table_border_depth: Option<usize>,
@@ -12324,7 +12370,6 @@ fn parse_styles_xml(
                                     paragraph_properties_depth: None,
                                     run_properties_depth: None,
                                     paragraph_border_depth: None,
-                                    numbering_level: 0,
                                     table_properties_depth: None,
                                     table_cell_margin_depth: None,
                                     table_border_depth: None,
@@ -12852,7 +12897,7 @@ fn parse_styles_xml(
                         style
                             .as_mut()
                             .ok_or_else(|| format_error(part, "DOCX style state is inconsistent"))?
-                            .numbering_level = required_u32(&attributes, "val", part)?;
+                            .paragraph.numbering_level = Some(required_u32(&attributes, "val", part)?);
                     }
                     "numId"
                         if style
@@ -12863,11 +12908,7 @@ fn parse_styles_xml(
                         let current = style.as_mut().ok_or_else(|| {
                             format_error(part, "DOCX style state is inconsistent")
                         })?;
-                        current.paragraph.numbering =
-                            Some((number_id != 0).then_some(NumberingRef {
-                                number_id,
-                                level: current.numbering_level,
-                            }));
+                        current.paragraph.numbering_id = Some(number_id);
                     }
                     "lang" => {
                         if let Some(properties) = style_run_properties_mut(
@@ -14181,6 +14222,7 @@ fn parse_story_collection_xml_with_styles(
     let mut entries = HashMap::new();
     let mut entry: Option<(usize, i32, Vec<Paragraph>, bool, bool)> = None;
     let mut paragraph: Option<(usize, Paragraph)> = None;
+    let mut pending_paragraph_style = false;
     let mut run: Option<RunState> = None;
     let mut text_depth = None;
     let mut hidden_depth = None;
@@ -14208,6 +14250,13 @@ fn parse_story_collection_xml_with_styles(
                         depth = depth.saturating_add(1);
                     }
                     return Ok(());
+                }
+                if pending_paragraph_style
+                    && !matches!(local, "pPr" | "pStyle")
+                    && let Some((_, current)) = &mut paragraph
+                {
+                    styles.apply(None, current, theme);
+                    pending_paragraph_style = false;
                 }
                 match local {
                     name if name == entry_name => {
@@ -14264,7 +14313,10 @@ fn parse_story_collection_xml_with_styles(
                         }
                         consume_source_object(&mut source_object_count, limits, part)?;
                         let mut parsed_paragraph = Paragraph::new(paragraph_index, None);
-                        styles.apply(None, &mut parsed_paragraph, theme);
+                        pending_paragraph_style = !empty;
+                        if empty {
+                            styles.apply(None, &mut parsed_paragraph, theme);
+                        }
                         let state = (depth, parsed_paragraph);
                         paragraph_index = paragraph_index.checked_add(1).ok_or_else(|| {
                             format_error(part, "DOCX story paragraph count exceeds supported range")
@@ -14297,7 +14349,8 @@ fn parse_story_collection_xml_with_styles(
                     }
                     "pStyle" if paragraph.is_some() => {
                         let style_id = required_attribute(&attributes, "val", part)?;
-                        styles.apply(
+                        pending_paragraph_style = false;
+                        styles.start_paragraph(
                             Some(&style_id),
                             &mut paragraph
                                 .as_mut()
@@ -14305,6 +14358,7 @@ fn parse_story_collection_xml_with_styles(
                                     format_error(part, "DOCX story paragraph is missing")
                                 })?
                                 .1,
+                            None,
                             theme,
                         );
                     }
@@ -14719,9 +14773,13 @@ fn parse_story_collection_xml_with_styles(
                         .as_ref()
                         .is_some_and(|(paragraph_depth, _)| *paragraph_depth == depth) =>
                     {
-                        let (_, paragraph) = paragraph.take().ok_or_else(|| {
+                        let (_, mut paragraph) = paragraph.take().ok_or_else(|| {
                             format_error(part, "DOCX story paragraph state is missing")
                         })?;
+                        if pending_paragraph_style {
+                            styles.apply(None, &mut paragraph, theme);
+                            pending_paragraph_style = false;
+                        }
                         entry
                             .as_mut()
                             .ok_or_else(|| format_error(part, "DOCX story entry is missing"))?
@@ -15898,10 +15956,6 @@ impl Layout<'_> {
         )
     }
 
-    fn active_floating_wrap_interval(&self) -> (Option<(f32, f32)>, Option<f32>) {
-        self.floating_wrap_interval(0.0)
-    }
-
     fn floating_wrap_interval(&self, lookahead: f32) -> (Option<(f32, f32)>, Option<f32>) {
         let column_left = self.column_x();
         let column_right = column_left + self.column_width();
@@ -15945,9 +15999,13 @@ impl Layout<'_> {
         (interval, next_bottom)
     }
 
-    fn avoid_blocking_floating_wraps(&mut self, required_width: f32) -> Result<(), Diagnostic> {
+    fn avoid_blocking_floating_wraps(
+        &mut self,
+        required_width: f32,
+        line_height: f32,
+    ) -> Result<(), Diagnostic> {
         loop {
-            let (interval, next_bottom) = self.active_floating_wrap_interval();
+            let (interval, next_bottom) = self.floating_wrap_interval(line_height);
             if interval.is_some_and(|(_, width)| width >= required_width) {
                 return Ok(());
             }
@@ -18296,7 +18354,7 @@ impl Layout<'_> {
                         height = height.max(pieces[end].4);
                         end += 1;
                     }
-                    self.avoid_blocking_floating_wraps(used)?;
+                    self.avoid_blocking_floating_wraps(used, 0.0)?;
                     let before = if first == 0 { paragraph.before } else { 0.0 };
                     self.ensure_vertical_space(
                         before
@@ -18367,7 +18425,7 @@ impl Layout<'_> {
                 .mixed_inline_drawing_layout(paragraph_width, self.font_metrics)
                 .filter(|layout| layout.before_end == 0)
             {
-                self.avoid_blocking_floating_wraps(layout.drawing_bounds.width)?;
+                self.avoid_blocking_floating_wraps(layout.drawing_bounds.width, 0.0)?;
                 self.ensure_vertical_space(
                     paragraph.before
                         + layout.height
@@ -18664,7 +18722,7 @@ impl Layout<'_> {
                 .filter(|drawing| !drawing.floating)
                 .map(|drawing| drawing.width)
                 .fold(1.0_f32, f32::max);
-            self.avoid_blocking_floating_wraps(required_width)?;
+            self.avoid_blocking_floating_wraps(required_width, 0.0)?;
             if self.cursor_y > self.page.margin_top + 0.01 {
                 self.cursor_y += paragraph.before;
             }
@@ -18701,7 +18759,18 @@ impl Layout<'_> {
                     && paragraph.text.chars().eq([EQUATION_PLACEHOLDER])
             })
             .map_or(1.0, |drawing| drawing.width);
-        self.avoid_blocking_floating_wraps(required_width)?;
+        // A line needs room for its indent (including its list marker) and
+        // its first glyph. An empty paragraph still has an indented end mark.
+        let first_glyph_width = paragraph.glyphs().next().map_or(1.0, |glyph| {
+            paragraph.character_width(0, glyph, self.font_metrics)
+        });
+        let first_line_minimum = paragraph.first_line_start().max(0.0)
+            + first_glyph_width.max(required_width)
+            + paragraph.indent_right.max(0.0);
+        self.avoid_blocking_floating_wraps(
+            first_line_minimum,
+            paragraph.effective_line_height(self.font_metrics),
+        )?;
         let mut drop_cap_bottom = None;
         if let Some(mut cap) = self.pending_drop_cap.take() {
             // WML stores the cap in a separate source paragraph, unlike Pages'
@@ -19016,15 +19085,14 @@ impl Layout<'_> {
                 }
             }
             if paragraph.clear_breaks.contains(&source_position) {
-                self.avoid_blocking_floating_wraps(self.column_width())?;
+                self.avoid_blocking_floating_wraps(self.column_width(), 0.0)?;
             }
-            while self.floating_wrap_interval(line_height).0.is_none() {
-                let Some(bottom) = self.floating_wrap_interval(line_height).1 else {
-                    break;
-                };
-                self.cursor_y = bottom;
-                self.ensure_vertical_space(line_height)?;
-            }
+            let minimum_width = if first_fragment {
+                first_line_minimum
+            } else {
+                required_width
+            };
+            self.avoid_blocking_floating_wraps(minimum_width, line_height)?;
             let wrap_bottom = self.floating_wrap_interval(line_height).1;
             let mut max_lines =
                 (((self.available_height() + 0.01) / line_height).floor() as usize).max(1);
@@ -25410,6 +25478,15 @@ impl Layout<'_> {
                 .in_part(&self.part),
             );
         }
+        if let Some(position) = position
+            && !position.bottom_aligned
+            && !position.y_relative_to_page
+            && position.y >= 0.0
+            && self.page_has_content
+            && self.cursor_y + position.y + floating_height > self.body_bottom + 0.01
+        {
+            self.next_column_or_page()?;
+        }
         let flow_y = position.map(|_| self.cursor_y);
         let floating_y = position.map(|position| {
             let maximum_y = (self.body_bottom - floating_height).max(self.page.margin_top);
@@ -27203,6 +27280,7 @@ fn format_numbering_value(value: u32, format: &str) -> String {
         "decimalEnclosedFullstop" => {
             super::enclosed_fullstop_number(value).unwrap_or_else(|| value.to_string())
         }
+        "none" => String::new(),
         "bullet" => "•".to_owned(),
         _ => value.to_string(),
     }
