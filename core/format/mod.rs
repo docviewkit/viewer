@@ -138,6 +138,8 @@ pub mod ods;
 pub mod odt;
 #[cfg(feature = "native-formats")]
 mod omml;
+#[cfg(any(feature = "native-formats", feature = "odf-formats"))]
+mod page_fields;
 #[cfg(any(feature = "iwork-formats", feature = "pdf-formats"))]
 pub mod pdf;
 #[cfg(any(feature = "iwork-formats", feature = "pdf-formats"))]

@@ -35,6 +35,7 @@ use super::drawingml::{
 };
 use super::omml::{OmmlCapture, OmmlNode, math_alphabet};
 use super::optional_xml_attribute as optional_attribute;
+use super::page_fields::{self, PAGE_COUNT_SLOT, PAGE_NUMBER_SLOT};
 use super::pptx::{
     DrawingMlLineEnd, drawingml_connector_geometry, drawingml_line_end, drawingml_line_end_fill,
     drawingml_preset_geometry, parse_ooxml_diagram_data, parse_ooxml_locked_canvases,
@@ -1925,7 +1926,11 @@ struct RubyCapture {
 }
 
 #[derive(Debug)]
-struct ComplexFieldState {
+struct WordFieldState {
+    simple_depth: Option<usize>,
+    paragraph_index: u32,
+    locked: bool,
+    hidden_result: bool,
     instruction: String,
     instruction_runs: Vec<InstructionRun>,
     result_start: u32,
@@ -1935,6 +1940,7 @@ struct ComplexFieldState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DynamicFieldKind {
     Page,
+    PageCount,
     Date,
     Time,
 }
@@ -2041,7 +2047,22 @@ struct InstructionRun {
     baseline_shift: f32,
 }
 
-impl ComplexFieldState {
+impl WordFieldState {
+    fn uses_default_page_format(&self) -> bool {
+        let mut switches = self.instruction.split_whitespace().skip(1);
+        while let Some(switch) = switches.next() {
+            if switch != "\\*"
+                || !switches.next().is_some_and(|value| {
+                    value.eq_ignore_ascii_case("MERGEFORMAT")
+                        || value.eq_ignore_ascii_case("CHARFORMAT")
+                })
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn append_instruction(&mut self, text: &str, style: Option<&TextStyle>) {
         let start = self.instruction.len();
         self.instruction.push_str(text);
@@ -2443,7 +2464,10 @@ impl Paragraph {
             style.fonts = RunFonts::default();
         }
         self.append_with_theme(
-            &char::from_u32(code).unwrap_or('\u{fffd}').to_string(),
+            &char::from_u32(code)
+                .filter(|c| !matches!(c, '\u{fffe}' | '\u{ffff}'))
+                .unwrap_or('\u{fffd}')
+                .to_string(),
             Some(&style),
             theme,
             part,
@@ -2989,6 +3013,39 @@ impl Paragraph {
         }
     }
 
+    // Page-field results end at the parser cursor. Removing only that suffix
+    // keeps a paragraph with many cached fields linear in its text length.
+    fn take_field_result(&mut self, start: u32) -> Option<TextStyle> {
+        if start == self.text_length {
+            return None;
+        }
+        let mut style = None;
+        for _ in start..self.text_length {
+            self.text.pop();
+        }
+        self.text_length = start;
+        while self.runs.last().is_some_and(|run| run.end > start) {
+            let run = self.runs.last_mut().unwrap();
+            if run.start < start {
+                for _ in start..run.end {
+                    run.text.pop();
+                }
+                run.end = start;
+                style = Some(run.style.clone());
+                break;
+            }
+            style = self.runs.pop().map(|run| run.style);
+        }
+        while self
+            .dynamic_fields
+            .last()
+            .is_some_and(|field| field.start >= start)
+        {
+            self.dynamic_fields.pop();
+        }
+        style
+    }
+
     fn with_dynamic_fields(
         &self,
         page_number: Option<&str>,
@@ -2998,6 +3055,7 @@ impl Paragraph {
         for field in self.dynamic_fields.iter().rev() {
             let replacement = match field.kind {
                 DynamicFieldKind::Page => page_number.map(str::to_owned),
+                DynamicFieldKind::PageCount => None,
                 DynamicFieldKind::Date => date_time.map(|value| {
                     field
                         .picture
@@ -5885,7 +5943,7 @@ fn parse_document_xml_with_styles(
     let mut table_count = 0_u32;
     let mut source_object_count = 0_usize;
     let mut field_instruction_depth = None;
-    let mut complex_fields: Vec<ComplexFieldState> = Vec::new();
+    let mut word_fields: Vec<WordFieldState> = Vec::new();
     let mut internal_hyperlink: Option<(usize, String, u32)> = None;
     let mut pending_page_reference = None;
     let mut hidden_revision_depth = None;
@@ -5963,7 +6021,7 @@ fn parse_document_xml_with_styles(
                         .as_ref()
                         .and_then(|paragraph| paragraph.run.as_ref())
                         .map(|run| &run.style);
-                    if let Some(field) = complex_fields.last_mut() {
+                    if let Some(field) = word_fields.last_mut() {
                         field.append_instruction(text, style);
                     }
                     let mut tokens = text.split_whitespace();
@@ -7587,6 +7645,11 @@ fn parse_document_xml_with_styles(
                             format_error(part, "DOCX paragraph parser state is inconsistent")
                         })?;
                         current.text_depth = (!empty).then_some(depth);
+                        if current.run.as_ref().is_some_and(|run| run.style.hidden)
+                            && let Some(field) = word_fields.last_mut()
+                        {
+                            field.hidden_result = true;
+                        }
                     }
                     "instrText" | "delInstrText" if paragraph.is_some() => {
                         if field_instruction_depth.is_some() {
@@ -7594,49 +7657,12 @@ fn parse_document_xml_with_styles(
                         }
                         field_instruction_depth = (!empty).then_some(depth);
                     }
-                    "fldChar" if paragraph.is_some() => {
-                        match optional_attribute(&attributes, "fldCharType", part)?.as_deref() {
-                            Some("begin") => {
-                                let result_start = paragraph
-                                    .as_ref()
-                                    .ok_or_else(|| {
-                                        format_error(
-                                            part,
-                                            "DOCX paragraph parser state is inconsistent",
-                                        )
-                                    })?
-                                    .paragraph
-                                    .text_length;
-                                complex_fields.push(ComplexFieldState {
-                                    instruction: String::new(),
-                                    instruction_runs: Vec::new(),
-                                    result_start,
-                                    separated: false,
-                                });
-                            }
-                            Some("separate") => {
-                                if let Some(field) = complex_fields.last_mut() {
-                                    field.separated = true;
-                                }
-                            }
-                            Some("end") => {
-                                let current = paragraph.as_mut().ok_or_else(|| {
-                                    format_error(
-                                        part,
-                                        "DOCX paragraph parser state is inconsistent",
-                                    )
-                                })?;
-                                let style = current.run.as_ref().map(|run| run.style.clone());
-                                finish_complex_field(
-                                    &mut complex_fields,
-                                    &mut current.paragraph,
-                                    style.as_ref(),
-                                    theme,
-                                    part,
-                                )?;
-                            }
-                            _ => {}
-                        }
+                    "fldSimple" | "fldChar" if paragraph.is_some() => {
+                        let current = paragraph.as_mut().unwrap();
+                        read_word_field(
+                            &mut word_fields, local == "fldSimple", depth, empty, &attributes,
+                            &mut current.paragraph, current.run.as_ref().map(|r| &r.style), theme, part,
+                        )?;
                     }
                     "bookmarkStart" if paragraph.is_some() => {
                         if let Some(name) = optional_attribute(&attributes, "name", part)?
@@ -8070,7 +8096,7 @@ fn parse_document_xml_with_styles(
                         let style_id = required_attribute(&attributes, "val", part)?;
                         if !(style_id.eq_ignore_ascii_case("Hyperlink")
                             || styles.hyperlink_style_ids.contains(&style_id))
-                            || !complex_fields
+                            || !word_fields
                                 .iter()
                                 .any(|field| is_toc_field(&field.instruction))
                         {
@@ -9878,6 +9904,11 @@ fn parse_document_xml_with_styles(
                                 .paragraph_border_depth = None;
                         }
                     }
+                    "fldSimple" if word_fields.last().is_some_and(|field| field.simple_depth == Some(depth)) => {
+                        if let Some(current) = paragraph.as_mut() {
+                            finish_word_field(&mut word_fields, &mut current.paragraph, None, theme, part)?;
+                        }
+                    }
                     "hyperlink" => {
                         if internal_hyperlink
                             .as_ref()
@@ -11609,8 +11640,60 @@ fn internal_hyperlink_bookmark(instruction: &str) -> Option<String> {
     None
 }
 
-fn finish_complex_field(
-    fields: &mut Vec<ComplexFieldState>,
+/// Both field encodings enclose a cached result. Simple fields carry their
+/// instruction on the element, complex fields collect it from intervening runs.
+#[allow(clippy::too_many_arguments)]
+fn read_word_field(
+    fields: &mut Vec<WordFieldState>,
+    simple: bool,
+    depth: usize,
+    empty: bool,
+    attributes: &[XmlAttribute<'_>],
+    paragraph: &mut Paragraph,
+    style: Option<&TextStyle>,
+    theme: &DocxTheme,
+    part: &str,
+) -> Result<(), Diagnostic> {
+    let marker = if simple {
+        None
+    } else {
+        optional_attribute(attributes, "fldCharType", part)?
+    };
+    if simple || marker.as_deref() == Some("begin") {
+        let instruction = if simple {
+            optional_attribute(attributes, "instr", part)?.unwrap_or_default()
+        } else {
+            String::new()
+        };
+        fields.push(WordFieldState {
+            simple_depth: simple.then_some(depth),
+            paragraph_index: paragraph.index,
+            hidden_result: false,
+            locked: optional_attribute(attributes, "fldLock", part)?
+                .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "on")),
+            instruction,
+            instruction_runs: Vec::new(),
+            result_start: paragraph.text_length,
+            separated: simple,
+        });
+        if simple && empty {
+            finish_word_field(fields, paragraph, style, theme, part)?;
+        }
+    } else if let Some(field) = fields
+        .last_mut()
+        .filter(|field| field.simple_depth.is_none())
+    {
+        match marker.as_deref() {
+            Some("separate") => field.separated = true,
+            Some("end") => finish_word_field(fields, paragraph, style, theme, part)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn finish_word_field(
+    fields: &mut Vec<WordFieldState>,
     paragraph: &mut Paragraph,
     style: Option<&TextStyle>,
     theme: &DocxTheme,
@@ -11619,8 +11702,59 @@ fn finish_complex_field(
     let Some(field) = fields.pop() else {
         return Ok(());
     };
+    let kind = dynamic_field_kind(&field.instruction);
+    if let Some(kind @ (DynamicFieldKind::Page | DynamicFieldKind::PageCount)) = kind {
+        if field.paragraph_index != paragraph.index || field.result_start > paragraph.text_length {
+            return Ok(());
+        }
+        let cached = field.result_start < paragraph.text_length;
+        // A nested field inside an IF instruction is not part of its visible result.
+        if fields.iter().any(|parent| !parent.separated) {
+            paragraph.take_field_result(field.result_start);
+            return Ok(());
+        }
+        if field.locked || (!cached && field.hidden_result) {
+            return Ok(());
+        }
+        // A cached complex PAGE already uses the existing section-aware story
+        // evaluator. Body layouts retain its authored fallback.
+        let existing_page_cache =
+            kind == DynamicFieldKind::Page && field.simple_depth.is_none() && cached;
+        if !existing_page_cache {
+            if !field.uses_default_page_format() {
+                return Ok(());
+            }
+            let cached_style = paragraph.take_field_result(field.result_start);
+            let style = cached_style
+                .as_ref()
+                .or(style)
+                .or_else(|| paragraph.runs.last().map(|run| &run.style))
+                .unwrap_or(&paragraph.base_run_style);
+            if style.hidden {
+                return Ok(());
+            }
+            let slot = if kind == DynamicFieldKind::Page {
+                PAGE_NUMBER_SLOT
+            } else {
+                PAGE_COUNT_SLOT
+            };
+            paragraph.append_segment(slot, style.clone(), part)?;
+        }
+        if kind == DynamicFieldKind::Page {
+            paragraph.dynamic_fields.push(DynamicField {
+                kind,
+                start: field.result_start,
+                end: paragraph.text_length,
+                picture: None,
+            });
+        }
+        return Ok(());
+    }
+    if field.simple_depth.is_some() {
+        return Ok(());
+    }
     if field.separated
-        && let Some(kind) = dynamic_field_kind(&field.instruction)
+        && let Some(kind) = kind
     {
         paragraph.dynamic_fields.push(DynamicField {
             kind,
@@ -11660,6 +11794,8 @@ fn dynamic_field_kind(instruction: &str) -> Option<DynamicFieldKind> {
     let command = instruction.split_whitespace().next()?;
     if command.eq_ignore_ascii_case("PAGE") {
         Some(DynamicFieldKind::Page)
+    } else if command.eq_ignore_ascii_case("NUMPAGES") {
+        Some(DynamicFieldKind::PageCount)
     } else if command.eq_ignore_ascii_case("DATE") {
         Some(DynamicFieldKind::Date)
     } else if command.eq_ignore_ascii_case("TIME")
@@ -13847,7 +13983,7 @@ fn parse_story_collection_xml_with_styles(
     let mut text_depth = None;
     let mut hidden_depth = None;
     let mut instruction_depth = None;
-    let mut complex_fields: Vec<ComplexFieldState> = Vec::new();
+    let mut word_fields: Vec<WordFieldState> = Vec::new();
     let mut paragraph_index = 0_u32;
     let mut source_object_count = 0_usize;
     parse_xml(bytes, limits, |event| {
@@ -14245,7 +14381,14 @@ fn parse_story_collection_xml_with_styles(
                         }
                         current.style.fonts.overlay(&fonts);
                     }
-                    "t" if paragraph.is_some() => text_depth = (!empty).then_some(depth),
+                    "t" if paragraph.is_some() => {
+                        text_depth = (!empty).then_some(depth);
+                        if run.as_ref().is_some_and(|run| run.style.hidden)
+                            && let Some(field) = word_fields.last_mut()
+                        {
+                            field.hidden_result = true;
+                        }
+                    }
                     "sym" if paragraph.is_some() => {
                         let style = run.as_ref().map(|run| &run.style);
                         paragraph
@@ -14285,45 +14428,18 @@ fn parse_story_collection_xml_with_styles(
                     "instrText" | "delInstrText" if paragraph.is_some() => {
                         instruction_depth = (!empty).then_some(depth)
                     }
-                    "fldChar" if paragraph.is_some() => {
-                        match optional_attribute(&attributes, "fldCharType", part)?.as_deref() {
-                            Some("begin") => {
-                                let result_start = paragraph
-                                    .as_ref()
-                                    .ok_or_else(|| {
-                                        format_error(part, "DOCX story paragraph is missing")
-                                    })?
-                                    .1
-                                    .text_length;
-                                complex_fields.push(ComplexFieldState {
-                                    instruction: String::new(),
-                                    instruction_runs: Vec::new(),
-                                    result_start,
-                                    separated: false,
-                                });
-                            }
-                            Some("separate") => {
-                                if let Some(field) = complex_fields.last_mut() {
-                                    field.separated = true;
-                                }
-                            }
-                            Some("end") => {
-                                let style = run.as_ref().map(|run| run.style.clone());
-                                finish_complex_field(
-                                    &mut complex_fields,
-                                    &mut paragraph
-                                        .as_mut()
-                                        .ok_or_else(|| {
-                                            format_error(part, "DOCX story paragraph is missing")
-                                        })?
-                                        .1,
-                                    style.as_ref(),
-                                    theme,
-                                    part,
-                                )?;
-                            }
-                            _ => {}
-                        }
+                    "fldSimple" | "fldChar" if paragraph.is_some() => {
+                        read_word_field(
+                            &mut word_fields,
+                            local == "fldSimple",
+                            depth,
+                            empty,
+                            &attributes,
+                            &mut paragraph.as_mut().unwrap().1,
+                            run.as_ref().map(|r| &r.style),
+                            theme,
+                            part,
+                        )?;
                     }
                     "separator" if run.is_some() => {
                         paragraph
@@ -14375,6 +14491,15 @@ fn parse_story_collection_xml_with_styles(
                 }
                 match local_name(name) {
                     "t" if text_depth == Some(depth) => text_depth = None,
+                    "fldSimple"
+                        if word_fields
+                            .last()
+                            .is_some_and(|field| field.simple_depth == Some(depth)) =>
+                    {
+                        if let Some(current) = paragraph.as_mut() {
+                            finish_word_field(&mut word_fields, &mut current.1, None, theme, part)?;
+                        }
+                    }
                     "instrText" | "delInstrText" if instruction_depth == Some(depth) => {
                         instruction_depth = None
                     }
@@ -14435,7 +14560,7 @@ fn parse_story_collection_xml_with_styles(
                 if hidden_depth.is_none() && instruction_depth.is_some() && paragraph.is_some() {
                     let instruction =
                         decode_xml_text(text).map_err(|error| with_part(error, part))?;
-                    if let Some(field) = complex_fields.last_mut() {
+                    if let Some(field) = word_fields.last_mut() {
                         field.append_instruction(&instruction, run.as_ref().map(|run| &run.style));
                     }
                 } else if hidden_depth.is_none()
@@ -14450,7 +14575,7 @@ fn parse_story_collection_xml_with_styles(
             }
             XmlEvent::Cdata(text) => {
                 if hidden_depth.is_none() && instruction_depth.is_some() && paragraph.is_some() {
-                    if let Some(field) = complex_fields.last_mut() {
+                    if let Some(field) = word_fields.last_mut() {
                         field.append_instruction(text, run.as_ref().map(|run| &run.style));
                     }
                 } else if hidden_depth.is_none()
@@ -15071,6 +15196,7 @@ struct Layout<'a> {
     sections: Vec<SectionState>,
     active_section_index: usize,
     section_page_count: u32,
+    page_labels: Vec<(u32, PageNumberFormat)>,
     page_number: u32,
     page_number_format: PageNumberFormat,
     field_date_time: Option<FieldDateTime>,
@@ -15350,6 +15476,7 @@ fn layout_document_with_font_metrics_at(
         sections,
         active_section_index: 0,
         section_page_count: 0,
+        page_labels: Vec::new(),
         page_number: initial_page_numbering.start.unwrap_or(1),
         page_number_format: initial_page_numbering.format,
         field_date_time,
@@ -15446,6 +15573,29 @@ fn layout_document_with_font_metrics_at(
         layout.paragraph(cap, 0.0)?;
     }
     layout.append_referenced_stories(referenced_stories)?;
+    let page_count = layout.units.len().to_string();
+    let page_label = |text: &str, index: u32| {
+        if text.contains(PAGE_NUMBER_SLOT) {
+            let (number, format) = layout.page_labels[index as usize];
+            Some(format_page_number(number, format))
+        } else {
+            text.contains(PAGE_COUNT_SLOT).then(String::new)
+        }
+    };
+    for object in &mut layout.objects {
+        if let Some(number) = object
+            .text
+            .as_deref()
+            .and_then(|text| page_label(text, object.unit_index))
+        {
+            page_fields::resolve_object(object, &number, &page_count);
+        }
+    }
+    for item in &mut layout.outline {
+        if let Some(number) = page_label(&item.title, item.unit_index) {
+            page_fields::resolve_text(&mut item.title, &number, &page_count);
+        }
+    }
     resolve_page_references(&mut layout.objects, &bookmarks, &page_references);
     resolve_internal_hyperlinks(&mut layout.objects, &bookmarks, &hyperlinks, part);
 
@@ -16056,6 +16206,7 @@ impl Layout<'_> {
             self.objects
                 .retain(|object| object.unit_index != unit_index);
             self.units.pop();
+            self.page_labels.pop();
             self.unit_index = None;
             self.page_number = self.page_number.saturating_sub(1).max(1);
         }
@@ -16178,6 +16329,8 @@ impl Layout<'_> {
         self.push_page_background(index)?;
         self.push_page_borders(index)?;
         self.push_active_stories(index, section_page_index, &page_number)?;
+        self.page_labels
+            .push((self.page_number, self.page_number_format));
         self.page_body_bottom = self.body_bottom;
         self.section_page_count = self
             .section_page_count
@@ -26373,6 +26526,11 @@ fn character_width_for_style(
     character: char,
     font_metrics: &FontMetricTable,
 ) -> f32 {
+    // During pagination a page-field slot occupies the advance of a decimal digit.
+    let character = match character {
+        '\u{fffe}' | '\u{ffff}' => '0',
+        value => value,
+    };
     if let Some(advance_em) = font_metrics.advance_em_at_size(
         &style.font_family,
         style.italic,
@@ -31794,6 +31952,64 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(footer_text, ["i", "๑", "1"]);
+    }
+
+    #[test]
+    fn resolves_word_page_fields_across_a_numbering_restart_and_preserves_caches() {
+        let page_fields = r#"<w:r><w:t>Body:</w:t></w:r><w:fldSimple w:instr="PAGE"/><w:fldSimple w:instr="NUMPAGES"/>"#;
+        let continuation = format!("<w:p><w:pPr><w:pageBreakBefore/></w:pPr>{page_fields}</w:p>");
+        let body = format!(
+            r#"<w:document xmlns:w="w" xmlns:r="r"><w:body>
+              <w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="footer"/>
+                <w:pgNumType w:fmt="lowerRoman" w:start="1"/></w:sectPr></w:pPr>{page_fields}</w:p>
+              <w:p>{page_fields}</w:p>{}
+              <w:sectPr><w:pgNumType w:start="1"/></w:sectPr></w:body></w:document>"#,
+            continuation.repeat(10)
+        );
+        let footer = br#"<w:ftr xmlns:w="w"><w:p>
+          <w:fldSimple w:instr="PAGE \* MERGEFORMAT"><w:r><w:rPr><w:b/></w:rPr><w:t>99</w:t></w:r></w:fldSimple>
+          <w:r><w:t>/</w:t><w:fldChar w:fldCharType="begin"/><w:instrText> NUMPAGES \* MERGEFORMAT </w:instrText>
+            <w:fldChar w:fldCharType="separate"/><w:t>17</w:t><w:fldChar w:fldCharType="end"/><w:t>|</w:t></w:r>
+          <w:fldSimple w:instr="NUMPAGES \* ROMAN"><w:r><w:t>XVII</w:t></w:r></w:fldSimple>
+          <w:fldSimple w:instr="PAGE" w:fldLock="true"><w:r><w:t>77</w:t></w:r></w:fldSimple>
+          <w:fldSimple w:instr="PAGE"><w:r><w:rPr><w:vanish/></w:rPr><w:t>7</w:t></w:r></w:fldSimple>
+          <w:r><w:fldChar w:fldCharType="begin"/><w:instrText> IF </w:instrText></w:r>
+          <w:fldSimple w:instr="PAGE"/>
+          <w:r><w:instrText> = 1 "x" "y" </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>x</w:t>
+            <w:fldChar w:fldCharType="end"/></w:r>
+        </w:p></w:ftr>"#;
+        let rels = br#"<Relationships><Relationship Id="footer" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>"#;
+        let bytes = stored_zip(&[
+            (PART, body.as_bytes()),
+            ("word/_rels/document.xml.rels", rels),
+            ("word/footer1.xml", footer),
+        ]);
+        let package = Package::open(&bytes, Limits::default()).unwrap();
+        let document = parse(&package, PART, Vec::new()).unwrap();
+        assert_eq!(document.units.len(), 12);
+        let page_numbers = ["i", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"];
+        for (index, number) in page_numbers.into_iter().enumerate() {
+            let mut page = document
+                .objects
+                .iter()
+                .filter(|o| o.unit_index == index as u32);
+            let footer = page
+                .clone()
+                .find(|o| o.source.part == "word/footer1.xml")
+                .unwrap();
+            assert_eq!(
+                footer.text.as_deref().unwrap(),
+                format!("{number}/12|XVII77x")
+            );
+            let Visual::RichText { runs, .. } = rich_text_visual(&footer.visual) else {
+                panic!("missing footer runs");
+            };
+            assert!(runs.iter().any(|r| r.bold && r.text == number));
+            let expected_body = format!("Body:{number}12");
+            assert!(
+                page.any(|o| o.source.part == PART && o.text.as_deref() == Some(&expected_body))
+            );
+        }
     }
 
     #[test]

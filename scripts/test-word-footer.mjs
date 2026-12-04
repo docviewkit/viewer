@@ -91,6 +91,24 @@ function checkPage(page, expectedInk, label) {
 }
 
 for (const browserType of [chromium, webkit]) {
+  test(`${browserType.name()} renders uncached PAGE and NUMPAGES in the supplied Word footer`, async t => {
+    // The original footer part is byte-for-byte intact. Two paragraphs
+    // replace the supplied checklist to give the fields distinct page values.
+    const browser = await browserType.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.goto(new URL("examples/viewer.html?fixture=word-footer-page-count.docx", url).href);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === "true");
+    const viewer = page.locator("#viewer");
+    assert.equal(await viewer.evaluate(element => element.state.unitCount), 2);
+    await viewer.locator('[data-action="interaction-mode"][data-interaction-mode="text"]').click();
+    for (const unitIndex of [0, 1]) {
+      await viewer.evaluate((element, unitIndex) => element.reveal({ kind: "unit", unitIndex }), unitIndex);
+      const footer = viewer.locator(`[data-object-id="docx:footer:${unitIndex}:0"][data-layout-source="render"]`);
+      assert.equal((await footer.textContent()).replaceAll(" ", ""), `第${unitIndex + 1}页/共2页`);
+    }
+  });
+
   test(`${browserType.name()} paints anchored Word footer text in the screen and authored colors`, { timeout: 45_000 }, async t => {
     const browser = await browserType.launch();
     t.after(() => browser.close());

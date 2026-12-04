@@ -1,6 +1,7 @@
 //! Native ODT text-flow parsing and bounded page layout.
 
 use super::optional_xml_attribute as optional_attribute;
+use super::page_fields::{self, PAGE_COUNT_SLOT, PAGE_NUMBER_SLOT};
 use std::collections::{HashMap, HashSet};
 
 use crate::diagnostic::{Diagnostic, DiagnosticCode, Fidelity, Phase};
@@ -8094,10 +8095,6 @@ fn parse_rel_column_width(value: &str) -> Option<f32> {
     (weight.is_finite() && weight > 0.0).then_some(weight)
 }
 
-/// Placeholder for `text:page-number` / `text:page-count` while stories are laid out.
-const ODT_PAGE_NUMBER_SLOT: &str = "\u{E000}";
-const ODT_PAGE_COUNT_SLOT: &str = "\u{E001}";
-
 #[derive(Clone, Copy, Debug)]
 enum RubyCapture {
     Base,
@@ -8106,8 +8103,8 @@ enum RubyCapture {
 
 fn is_odf_dynamic_page_field(local: &str) -> Option<&'static str> {
     match local {
-        "page-number" => Some(ODT_PAGE_NUMBER_SLOT),
-        "page-count" => Some(ODT_PAGE_COUNT_SLOT),
+        "page-number" => Some(PAGE_NUMBER_SLOT),
+        "page-count" => Some(PAGE_COUNT_SLOT),
         _ => None,
     }
 }
@@ -8174,28 +8171,6 @@ fn format_odf_time_value(value: &str) -> String {
 }
 
 fn resolve_odf_page_fields(objects: &mut [Object], page_count: u32, starts: &[(u32, u32)]) {
-    fn replace(text: &mut String, number: &str, count: &str) {
-        if text.contains(ODT_PAGE_NUMBER_SLOT) || text.contains(ODT_PAGE_COUNT_SLOT) {
-            *text = text
-                .replace(ODT_PAGE_NUMBER_SLOT, number)
-                .replace(ODT_PAGE_COUNT_SLOT, count);
-        }
-    }
-    fn resolve_visual(visual: &mut Visual, number: &str, count: &str) {
-        match visual {
-            Visual::RichText { runs, .. } => {
-                for run in runs {
-                    replace(&mut run.text, number, count);
-                }
-            }
-            Visual::TextLayout { visual, .. }
-            | Visual::Layer { visual, .. }
-            | Visual::Effect { visual, .. }
-            | Visual::TextEffects { visual, .. }
-            | Visual::StrokeStyle { visual, .. } => resolve_visual(visual, number, count),
-            _ => {}
-        }
-    }
     let count = page_count.max(1).to_string();
     for object in objects {
         let number = starts
@@ -8206,10 +8181,7 @@ fn resolve_odf_page_fields(objects: &mut [Object], page_count: u32, starts: &[(u
                 start.saturating_add(object.unit_index - page)
             })
             .to_string();
-        if let Some(text) = object.text.as_mut() {
-            replace(text, &number, &count);
-        }
-        resolve_visual(&mut object.visual, &number, &count);
+        page_fields::resolve_object(object, &number, &count);
     }
 }
 
@@ -8450,7 +8422,8 @@ mod tests {
             };
             let painted: String = runs.iter().map(|run| run.text.as_str()).collect();
             assert_eq!(Some(painted.as_str()), object.text.as_deref());
-            assert!(!painted.contains(['\u{E000}', '\u{E001}']));
+            assert!(!painted.contains(super::PAGE_NUMBER_SLOT));
+            assert!(!painted.contains(super::PAGE_COUNT_SLOT));
         }
         // The authored restart, not the cached field text, controls numbering.
         for (value, expected) in [("7", [7, 8, 7, 8]), ("auto", [1, 2, 3, 4])] {
@@ -9909,7 +9882,7 @@ mod tests {
           <office:master-styles>
             <style:master-page style:name="Standard">
               <style:footer>
-                <text:p><text:page-number text:select-page="current"/>/<text:page-count/></text:p>
+                <text:p>&#xE000;<text:page-number text:select-page="current"/>/<text:page-count/>&#xE001;</text:p>
               </style:footer>
             </style:master-page>
           </office:master-styles>
@@ -9951,14 +9924,13 @@ mod tests {
         assert!(!footers.is_empty(), "{:?}", parsed.objects);
         for footer in &footers {
             let text = footer.text.as_deref().unwrap();
-            assert!(
-                text.starts_with(&format!("{}/", footer.unit_index + 1)),
-                "footer page slot must match its page: {text} on unit {}",
-                footer.unit_index
-            );
-            assert!(
-                text.ends_with(&format!("/{}", parsed.units.len())),
-                "footer page count must match the laid-out document: {text}",
+            assert_eq!(
+                text,
+                format!(
+                    "\u{E000}{}/{}\u{E001}",
+                    footer.unit_index + 1,
+                    parsed.units.len()
+                )
             );
         }
     }

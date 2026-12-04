@@ -60,7 +60,7 @@ for (const [name, type] of Object.entries({ chromium, webkit })) {
       if (index < 3) {
         assert.ok(painted.some(item => item.text === number && item.font.includes('53.333')), `${name}: large body number ${number}`);
       }
-      assert.ok(painted.every(item => !/[\uE000\uE001]/u.test(item.text)), `${name}: no unresolved fields`);
+      assert.ok(painted.every(item => !/[\uFFFE\uFFFF]/u.test(item.text)), `${name}: no unresolved fields`);
       await page.locator(selector).screenshot({ path: `output/3923/${name}-${index}.png` });
     }
     assert.ok(state.info.units[0].height > state.info.units[0].width);
