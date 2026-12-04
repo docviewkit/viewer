@@ -10,6 +10,7 @@ pub(super) struct View {
     rotation: [f32; 2],
     depth: f32,
     series_gap: f32,
+    depth_to_height: f32,
     lights: Option<Vec<Light>>,
 }
 
@@ -19,6 +20,7 @@ struct Light {
     space: u64,
     ambient: Point,
     diffuse: Point,
+    specular: Point,
     intensity: f32,
 }
 
@@ -135,6 +137,7 @@ impl View {
                     space: numbers_varint(light, 7, part)?.unwrap_or(0),
                     ambient: vector(numbers_first_bytes(light, 2, part)?, part, [0.0; 3])?,
                     diffuse: vector(numbers_first_bytes(light, 3, part)?, part, [1.0; 3])?,
+                    specular: vector(numbers_first_bytes(light, 4, part)?, part, [0.0; 3])?,
                     intensity: keynote_fixed32_field(light, 5, part)?
                         .filter(|v| v.is_finite())
                         .unwrap_or(1.0)
@@ -156,6 +159,7 @@ impl View {
                     space: 1,
                     ambient: [0.0; 3],
                     diffuse: [1.0; 3],
+                    specular: [1.0; 3],
                     intensity,
                 });
             }
@@ -165,6 +169,7 @@ impl View {
             // An explicit empty/disabled rig has no enabled light. Retain the
             // legacy fallback only for kinds outside the native 3D controls.
             lights: (package.is_some() || native_default).then_some(lights),
+            depth_to_height: component(scale, 3, 1.0)? / component(scale, 2, 1.0)?.max(0.01),
             series_gap: keynote_fixed32_field(properties, 3, part)?
                 .filter(|v| v.is_finite())
                 .unwrap_or(1.0)
@@ -183,6 +188,124 @@ impl View {
                     _ => 1.0,
                 })
             .clamp(0.01, 20.0),
+        })
+    }
+
+    // Approximate the glossy rectangular bar with two projected vector ramps.
+    // The longitudinal ramp samples a tinted Blinn highlight from the archive's
+    // chart-space lights. A deeper extrusion rolls off over more of the face.
+    fn bar_face_visual(&self, face: &Face, plot: Rect, points: &[(f32, f32)]) -> Option<Visual> {
+        if self.kind != KeynoteChartKind::Bar
+            || face.color & 255 != 255
+            || face.points.len() != 4
+            || face.points.iter().any(|p| p[2] != face.points[0][2])
+        {
+            return None;
+        }
+        let lights = self.lights.as_ref()?;
+        let facing = self
+            .rotation
+            .iter()
+            .map(|a| a.to_radians().cos())
+            .product::<f32>()
+            .max(0.0);
+        let gloss = facing.powi(64);
+        if gloss < 1.0 / 255.0 {
+            return None;
+        }
+        let (xmin, xmax) = face
+            .points
+            .iter()
+            .map(|p| p[0])
+            .fold((1.0f32, 0.0f32), |(a, b), x| (a.min(x), b.max(x)));
+        let mut stops = Vec::with_capacity(5);
+        for i in 0..=4 {
+            let t = i as f32 / 4.0;
+            let x = xmin + t * (xmax - xmin);
+            // Approximate the view ray in the bar's category/value coordinates.
+            let vy = 1.0 - 2.0 * x;
+            let vz = 1.0 / (1.0 + vy * vy).sqrt();
+            let mut gains = [1.0; 3];
+            for light in lights
+                .iter()
+                .filter(|l| l.space == 1 && l.direction[2] > 0.0)
+            {
+                let [lx, ly, lz] = light.direction;
+                let hy = ly + vy * vz;
+                let hz = lz + vz;
+                let half_cos = hz / (lx * lx + hy * hy + hz * hz).sqrt();
+                let strength = 0.5 * gloss * light.intensity * half_cos.powi(6);
+                for (gain, specular) in gains.iter_mut().zip(light.specular) {
+                    *gain += strength * specular;
+                }
+            }
+            let color = [24, 16, 8]
+                .into_iter()
+                .zip(gains)
+                .fold(255, |rgba, (shift, gain)| {
+                    let channel = ((face.color >> shift) & 255) as f32;
+                    rgba | (((channel * gain).round().clamp(0.0, 255.0) as u32) << shift)
+                });
+            stops.push(GradientStop { offset: t, color });
+        }
+        if stops.iter().all(|s| s.color == face.color) {
+            return None;
+        }
+        // Quad vertices are emitted around the perimeter. Project each ramp
+        // between edge midpoints so it rotates with its own face.
+        let midpoint = |axis: usize, high: bool| {
+            let edge = face
+                .points
+                .iter()
+                .map(|p| p[axis])
+                .reduce(if high { f32::max } else { f32::min })
+                .unwrap();
+            face.points
+                .iter()
+                .zip(points)
+                .filter(|(p, _)| p[axis] == edge)
+                .fold((0.0, 0.0), |(x, y), (_, p)| (x + p.0 * 0.5, y + p.1 * 0.5))
+        };
+        let gradient = |start: (f32, f32), end: (f32, f32), stops| Paint::LinearGradient {
+            x0: start.0,
+            y0: start.1,
+            x1: end.0,
+            y1: end.1,
+            stops,
+        };
+        let base = gradient(midpoint(0, false), midpoint(0, true), stops);
+        let edge = (self.depth_to_height / 8.0).clamp(0.01, 0.5);
+        let shadow = gradient(
+            midpoint(1, true),
+            midpoint(1, false),
+            [
+                (0.0, 150.0),
+                (edge * 0.4, 50.0),
+                (edge, 0.0),
+                (1.0 - edge, 0.0),
+                (1.0 - edge * 0.25, 28.0),
+                (1.0, 92.0),
+            ]
+            .into_iter()
+            .map(|(offset, alpha)| GradientStop {
+                offset,
+                color: (alpha * gloss) as u32,
+            })
+            .collect(),
+        );
+        Some(Visual::Group {
+            children: [base, shadow]
+                .into_iter()
+                .map(|fill| crate::model::VisualBrushChild {
+                    bounds: plot,
+                    visual: Visual::PaintedShape {
+                        geometry: crate::format::polygon_geometry(points),
+                        fill,
+                        stroke: Paint::None,
+                        stroke_width: 0.0,
+                    },
+                })
+                .collect(),
         })
     }
 
@@ -316,9 +439,8 @@ impl Scene<'_> {
                         // RGB 10; a single left fill adds its encoded diffuse.
                         // Native fourfold single-point-light control keeps the
                         // diffuse end-cap at its material color, rather than
-                        // bleaching toward white. Specular remains separate
-                        // and unvalidated; do not clamp the final surface RGB
-                        // as a substitute for its missing contribution.
+                        // bleaching toward white. Apply the surface highlight
+                        // separately after this diffuse term.
                         (0.2 * 0.2 + component * illumination[index].clamp(0.0, 1.0))
                             .clamp(0.0, 1.0)
                     } else {
@@ -855,12 +977,13 @@ pub(super) fn push(
             parent_numeric_id,
             parent_stable_id,
             serial,
-            Visual::PaintedShape {
-                geometry: crate::format::polygon_geometry(&points),
-                fill: Paint::Solid(face.color),
-                stroke: Paint::None,
-                stroke_width: 0.0,
-            },
+            view.bar_face_visual(&face, plot, &points)
+                .unwrap_or_else(|| Visual::PaintedShape {
+                    geometry: crate::format::polygon_geometry(&points),
+                    fill: Paint::Solid(face.color),
+                    stroke: Paint::None,
+                    stroke_width: 0.0,
+                }),
         )?;
         objects
             .last_mut()
@@ -1019,6 +1142,7 @@ mod tests {
             rotation: [18.5, 18.125],
             depth: 0.2,
             series_gap: 1.0,
+            depth_to_height: 1.0,
             lights: None,
         };
         let plot = Rect {

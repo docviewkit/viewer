@@ -68,3 +68,50 @@ for (const engine of [chromium, webkit]) {
     assert.deepEqual(errors, []);
   });
 }
+
+for (const engine of [chromium, webkit]) {
+  test(`${engine.name()}: Keynote bar lighting follows the native depth controls`, { timeout: 90_000 }, async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    // Real Keynote controls, with only unused media and thumbnails removed.
+    // Keynote's PDF exports put the long blue bar's center near RGB 125/199/254
+    // at 60% slide width, with a much wider dark upper edge at 100% depth.
+    for (const depth of [0, 100]) {
+      const page = await browser.newPage();
+      const errors = [];
+      page.on("pageerror", error => errors.push(error.message));
+      page.on("console", message => { if (message.type() === "error") errors.push(message.text()); });
+      await page.goto(`${url}examples/viewer.html`);
+      await page.waitForFunction(() => document.documentElement.dataset.ready === "true");
+      await page.locator("#viewer-file-input").setInputFiles(`tests/fixtures/bar-depth${depth}-camera.key`);
+      await page.waitForFunction(() => {
+        const viewer = document.querySelector("docviewkit-viewer");
+        return viewer.state.info?.format === "keynote" && viewer.state.status === "ready";
+      });
+      const surface = page.locator("docviewkit-viewer").locator("canvas.surface:visible").first();
+      const samples = await surface.evaluate(canvas => {
+        const { width, height } = canvas;
+        const pixels = canvas.getContext("2d").getImageData(0, 0, width, height).data;
+        return [0.22, 0.4, 0.6].map(fraction => {
+          const x = Math.round(fraction * width);
+          const rgb = y => pixels.subarray(4 * (y * width + x), 4 * (y * width + x) + 3);
+          const blue = y => rgb(y)[2] - rgb(y)[0] > 40;
+          let bottom = height - 1;
+          while (bottom > 0 && !blue(bottom)) bottom--;
+          let top = bottom;
+          while (top > 0 && blue(top - 1)) top--;
+          if (bottom - top < 8) throw new Error("Could not locate the long blue bar");
+          return [0.05, 0.55].map(y => Array.from(rgb(Math.round(top + (bottom - top) * y))));
+        });
+      });
+      const [[, left], [upper, middle], [, right]] = samples;
+      assert.ok(right[0] - left[0] >= 12, `longitudinal highlight: ${left} to ${right}`);
+      const native = depth === 0 ? [125, 199, 254] : [120, 190, 255];
+      assert.ok(right.every((channel, i) => Math.abs(channel - native[i]) <= 15), `native ${native}, got ${right}`);
+      const edgeContrast = middle[0] - upper[0];
+      assert.ok(depth === 0 ? edgeContrast < 25 : edgeContrast > 30, `depth ${depth}, edge contrast ${edgeContrast}`);
+      assert.deepEqual(errors, []);
+      await page.close();
+    }
+  });
+}
