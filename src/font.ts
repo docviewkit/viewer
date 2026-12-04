@@ -2543,7 +2543,15 @@ async function resolveLocalFonts(
     "Local font probing",
   );
   const probeContext = ambientFontProbeContext();
-  for (let index = 0; index < localCandidates.length; index += 1) {
+  // WebKit can resolve SimSun and SimHei CSS names to unrelated system
+  // substitutes even when local() correctly reports the authored face absent.
+  // Prefer a loadable named Office-compatible face to that CSS-only match.
+  const probeOrder = localCandidates.map((candidate, index) => ({
+    index,
+    cssOnlySubstitute: results[index]?.status !== "fulfilled"
+      && /^(?:宋体|新宋体|simsun|nsimsun|黑体|simhei)$/iu.test(candidate.requested.family),
+  })).sort((left, right) => Number(left.cssOnlySubstitute) - Number(right.cssOnlySubstitute));
+  for (const { index } of probeOrder) {
     const candidate = localCandidates[index];
     if (candidate === undefined) continue;
     const { requested, key, alias, localFamily, declared, localFace, face } = candidate;

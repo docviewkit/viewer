@@ -18297,8 +18297,10 @@ impl Layout<'_> {
         }
         self.previous_paragraph_after = 0.0;
         // Mixed inline objects and intervening text share each row baseline.
-        if matches!(paragraph.align, TextAlign::Start | TextAlign::Justify)
-            && paragraph.frame.is_none()
+        if matches!(
+            paragraph.align,
+            TextAlign::Start | TextAlign::Center | TextAlign::Justify
+        ) && paragraph.frame.is_none()
             && paragraph.numbering.is_none()
             && paragraph.references.is_empty()
             && paragraph.page_breaks.is_empty()
@@ -18307,7 +18309,10 @@ impl Layout<'_> {
             && paragraph.layout_origin().abs() < 0.01
             && paragraph.indent_right.abs() < 0.01
             && !paragraph.text.is_empty()
-            && paragraph.drawings.len() > 1
+            && (paragraph.drawings.len() > 1
+                || (paragraph.align == TextAlign::Center
+                    && !paragraph.drawings.is_empty()
+                    && paragraph.text.chars().all(|c| c == ' ')))
             && paragraph.drawings.iter().all(|d| {
                 !d.omitted
                     && !d.floating
@@ -18366,7 +18371,11 @@ impl Layout<'_> {
                             },
                     )?;
                     let y = self.cursor_y + before;
-                    let mut x = 0.0;
+                    let mut x = if paragraph.align == TextAlign::Center {
+                        (width - used).max(0.0) / 2.0
+                    } else {
+                        0.0
+                    };
                     for (index, &(start, finish, drawing_slot, w, h)) in
                         pieces.iter().enumerate().take(end).skip(first)
                     {
@@ -18747,8 +18756,32 @@ impl Layout<'_> {
         }
 
         let mut numbering_label = self.next_numbering_label(paragraph.numbering);
-        let numbering_label_offset =
+        let mut numbering_label_offset =
             self.reserve_numbering_label_width(&mut paragraph, numbering_label.as_ref());
+        // A centered single-line caption aligns its generated marker and its
+        // text as one line, including the authored suffix between them.
+        if numbering_label.is_some()
+            && paragraph.align == TextAlign::Center
+            && paragraph.drawings.is_empty()
+            && !paragraph.text.contains(['\n', '\t'])
+        {
+            let marker_start = numbering_label_offset
+                .unwrap_or(paragraph.indent_left + paragraph.first_line_indent.min(0.0));
+            let text_start = paragraph.first_line_start();
+            let text_width: f32 = paragraph
+                .glyphs()
+                .enumerate()
+                .map(|(i, c)| paragraph.character_width(i as u32, c, self.font_metrics))
+                .sum();
+            let available = self.column_width() - paragraph.indent_right - marker_start;
+            let remaining = available - (text_start - marker_start + text_width);
+            if remaining >= 0.0 {
+                let offset = remaining / 2.0;
+                numbering_label_offset = Some(marker_start + offset);
+                paragraph.numbering_text_start = Some(text_start + offset);
+                paragraph.align = TextAlign::Start;
+            }
+        }
         let required_width = paragraph
             .drawings
             .iter()
@@ -18934,7 +18967,13 @@ impl Layout<'_> {
                 paragraph_before + first_line_height
             };
         self.reserve_paragraph_footnotes(&paragraph, minimum_body_height)?;
-        if self.cursor_y <= self.page.margin_top + 0.01 {
+        // The first paragraph of a new page section retains its authored
+        // space before. Automatic page continuations suppress this space.
+        let starts_section = self.active_section_index > 0
+            && self.section_page_count == 1
+            && self.column_index == 0
+            && !self.page_has_content;
+        if self.cursor_y <= self.page.margin_top + 0.01 && !starts_section {
             paragraph_before = 0.0;
         }
         if let Some(lines) = variable_lines {
@@ -24795,13 +24834,19 @@ impl Layout<'_> {
             )?;
             let inner_width = (width - cell_margins.left - cell_margins.right).max(1.0);
             let content_height = measure_cell_content_height(cell, inner_width, self.font_metrics)?;
-            let mut content_y = cell_margins.top
-                + cell_vertical_offset(
+            // Split cells flow from their first line. Vertical alignment applies
+            // inside the first fragment if it contains that cell's whole text.
+            let align_offset = if fragment_start == 0.0 {
+                cell_vertical_offset(
                     cell.vertical_align,
-                    row_height,
+                    fragment_height,
                     content_height,
                     cell_margins,
-                );
+                )
+            } else {
+                0.0
+            };
+            let mut content_y = cell_margins.top;
             for (paragraph_index, paragraph) in cell.paragraphs().enumerate() {
                 let text_width = paragraph.layout_width(inner_width);
                 let line_height = paragraph.effective_line_height(self.font_metrics);
@@ -24822,7 +24867,7 @@ impl Layout<'_> {
                             start,
                             end,
                             u32::try_from(line_index).unwrap_or(u32::MAX),
-                            row_y + line_top - fragment_start,
+                            row_y + line_top - fragment_start + align_offset,
                             line_height,
                             Some((cell_numeric_id, cell_stable_id.clone())),
                             Some((row.index, column)),
@@ -25581,11 +25626,28 @@ impl Layout<'_> {
                 row_height_with_bottom_border
             };
             let cell_margins = row_cell_margins[row_position];
+            let split_context = RowSplitContext {
+                column_edges: &column_edges,
+                horizontal_spans: &horizontal_spans,
+                horizontal_continuations: &horizontal_continuations,
+                cell_margins,
+                font_metrics: self.font_metrics,
+            };
             if position.is_none()
                 && self.page_has_content
                 && required_row_height > self.available_height()
-                && row_height > self.body_content_height()
+                && !keep_with_next[row_position]
                 && row_can_split(&row)
+                && (row_height > self.body_content_height()
+                    || (row.minimum_height <= self.available_height()
+                        && split_row_fragment_height(
+                            &row,
+                            row_height,
+                            0.0,
+                            self.available_height(),
+                            split_context,
+                        )?
+                        .1))
             {
                 flush_rows(self, &mut pending_rows, &fragment, fragment_index)?;
                 let mut row_offset = 0.0_f32;
@@ -25630,18 +25692,12 @@ impl Layout<'_> {
                         }
                         repeat_headers = false;
                     }
-                    let fragment_height = split_row_fragment_height(
+                    let (fragment_height, _) = split_row_fragment_height(
                         &row,
                         row_height,
                         row_offset,
                         self.available_height(),
-                        RowSplitContext {
-                            column_edges: &column_edges,
-                            horizontal_spans: &horizontal_spans,
-                            horizontal_continuations: &horizontal_continuations,
-                            cell_margins,
-                            font_metrics: self.font_metrics,
-                        },
+                        split_context,
                     )?;
                     let row_y = self.cursor_y;
                     self.push_split_table_row_cells(
@@ -26726,6 +26782,7 @@ fn row_can_split(row: &Row) -> bool {
         })
 }
 
+#[derive(Clone, Copy)]
 struct RowSplitContext<'a> {
     column_edges: &'a [f32],
     horizontal_spans: &'a HashMap<(u32, u32), u32>,
@@ -26740,7 +26797,7 @@ fn split_row_fragment_height(
     fragment_start: f32,
     capacity: f32,
     context: RowSplitContext<'_>,
-) -> Result<f32, Diagnostic> {
+) -> Result<(f32, bool), Diagnostic> {
     let RowSplitContext {
         column_edges,
         horizontal_spans,
@@ -26750,9 +26807,10 @@ fn split_row_fragment_height(
     } = context;
     let tentative_end = (fragment_start + capacity).min(row_height);
     if tentative_end >= row_height {
-        return Ok(row_height - fragment_start);
+        return Ok((row_height - fragment_start, false));
     }
     let mut fragment_end = tentative_end;
+    let mut has_text_break = false;
     let mut column = 0_usize;
     for cell in &row.cells {
         let cell_margins = cell.content_margins(cell_margins);
@@ -26774,14 +26832,8 @@ fn split_row_fragment_height(
         let width =
             (column_edges[end] - column_edges[column] - cell_margins.left - cell_margins.right)
                 .max(1.0);
-        let content_height = measure_cell_content_height(cell, width, font_metrics)?;
-        let mut content_y = cell_margins.top
-            + cell_vertical_offset(
-                cell.vertical_align,
-                row_height,
-                content_height,
-                cell_margins,
-            );
+        let mut content_y = cell_margins.top;
+        let mut fits_line = false;
         for (paragraph_index, paragraph) in cell.paragraphs().enumerate() {
             let text_width = paragraph.layout_width(width);
             let line_height = paragraph.effective_line_height(font_metrics);
@@ -26790,6 +26842,13 @@ fn split_row_fragment_height(
             for line_index in 0..line_count {
                 let line_top = content_y + line_index as f32 * line_height;
                 let line_bottom = line_top + line_height;
+                // Only start a page-fitting row on this page if actual lines
+                // of a cell can be distributed across both fragments.
+                if line_bottom <= tentative_end + 0.01 {
+                    fits_line = true;
+                } else if fits_line {
+                    has_text_break = true;
+                }
                 if line_top + 0.01 < fragment_end && line_bottom > fragment_end + 0.01 {
                     fragment_end = fragment_end.min(line_top);
                 }
@@ -26801,11 +26860,12 @@ fn split_row_fragment_height(
         }
         column = source_end;
     }
-    Ok(if fragment_end <= fragment_start + 0.5 {
+    let height = if fragment_end <= fragment_start + 0.5 {
         tentative_end - fragment_start
     } else {
         fragment_end - fragment_start
-    })
+    };
+    Ok((height, has_text_break))
 }
 
 fn measure_cell_content_height(

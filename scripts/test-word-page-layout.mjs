@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { after, before, test } from "node:test";
@@ -248,9 +249,9 @@ for (const browserType of [chromium, webkit]) {
     await page.waitForFunction(() => document.documentElement.dataset.ready === "true");
     const viewer = page.locator("#viewer");
     await viewer.locator('[data-interaction-mode="text"]').click();
-    const sheet = viewer.locator(".stage, .continuous-page[data-unit-index='0']").filter({ has: page.locator(".text-layer-fragment") }).first();
+    const sheet = viewer.locator(".stage, .continuous-page[data-unit-index='0']").filter({ has: page.locator(".text-layer-fragment:visible") }).first();
     await sheet.waitFor();
-    const lines = await sheet.locator(".text-layer-fragment").evaluateAll(elements => elements.map(el => {
+    const lines = await sheet.locator(".text-layer-fragment:visible").evaluateAll(elements => elements.map(el => {
       const { top, bottom, left } = el.getBoundingClientRect();
       return { text: el.textContent.trim(), top, bottom, left };
     }));
@@ -262,7 +263,7 @@ for (const browserType of [chromium, webkit]) {
     for (const [number, heading] of [["3", "术语和定义"], ["4", "缩略语与符号"]]) {
       const title = find(heading);
       assert.ok(lines.some(f => f.text === number && f.left < title.left && Math.abs(f.top - title.top) < 5),
-        `Incorrect chapter number for ${heading}`);
+        `Incorrect chapter number for ${heading} at ${title.top}: ${JSON.stringify(lines.filter(f => f.text === number))}`);
     }
     find("3.1");
     const intro = find("以下缩略语适用于本文件：");
@@ -320,3 +321,69 @@ test("a text-anchored glossary that cannot fit moves with its anchor paragraph",
   const first = pages[1]?.find(o => o.text === "API");
   assert.ok(intro && first && intro.y + intro.height <= first.y);
 });
+
+// Run with ICCOA_DOCX pointing to the complete supplied original. The page
+// boundaries and geometry below were read from Word's 96 dpi native export.
+for (const browserType of [chromium, webkit]) {
+  test(`${browserType.name()} paginates the original ICCOA standard and centers figure 1`,
+    { skip: !process.env.ICCOA_DOCX }, async t => {
+      const bytes = await readFile(process.env.ICCOA_DOCX);
+      assert.equal(createHash("sha256").update(bytes).digest("hex"),
+        "34f552134a4e3dfa3c1b4b6a3e5276bd71a17fd1e5500aa6a2c460b416289029", "Original supplied DOCX");
+      const browser = await browserType.launch();
+      t.after(() => browser.close());
+      const page = await browser.newPage({ viewport: { width: 1400, height: 1250 } });
+      const errors = [];
+      page.on("pageerror", error => errors.push(error.message));
+      page.on("console", message => { if (message.type() === "error") errors.push(message.text()); });
+      await page.route("**/tests/fixtures/iccoa-original.docx", route => route.fulfill({ body: bytes }));
+      await page.goto(new URL("examples/viewer.html?fixture=iccoa-original.docx", url).href);
+      await page.waitForFunction(() => document.documentElement.dataset.ready === "true");
+      const viewer = page.locator("#viewer");
+      assert.equal(await viewer.evaluate(v => v.state.unitCount), 32);
+      await viewer.locator('[data-interaction-mode="text"]').click();
+      async function renderedPage(number) {
+        await viewer.evaluate((v, index) => v.reveal({ kind: "unit", unitIndex: index }), number - 1);
+        const sheet = viewer.locator(`.continuous-page[data-unit-index="${number - 1}"][data-rendered="true"]`);
+        await sheet.locator(".text-layer-fragment").first().waitFor();
+        return sheet;
+      }
+      const toc = await renderedPage(2);
+      assert.ok((await toc.textContent()).includes("APDU"));
+      assert.ok(!(await toc.textContent()).includes("总体介绍"));
+      assert.ok((await (await renderedPage(3)).textContent()).includes("总体介绍"));
+      assert.ok((await (await renderedPage(6)).textContent()).includes("系统架构及功能要求"));
+      assert.ok((await (await renderedPage(8)).textContent()).includes("midShareCert"), "Certificate row starts on page 8");
+      const figure = await renderedPage(10);
+      const geometry = await figure.evaluate(el => {
+        const page = el.getBoundingClientRect();
+        const scale = 794 / page.width;
+        const fragments = [...el.querySelectorAll(".text-layer-fragment")].map(f => {
+          const r = f.getBoundingClientRect();
+          return { text: f.textContent.trim(), x: (r.x - page.x) * scale, y: (r.y - page.y) * scale,
+            end: (r.right - page.x) * scale };
+        });
+        const title = fragments.find(f => f.text === "开通车主钥匙证书关系");
+        const label = title && fragments.find(f => f.text.startsWith("图") && Math.abs(f.y - title.y) < 4 && f.x < title.x);
+        return { title, label };
+      });
+      assert.ok(geometry.title && geometry.label, "Figure 1 and its caption must appear together on page 10");
+      assert.ok(Math.abs((geometry.label.x + geometry.title.end) / 2 - 406) < 5, "Caption group center");
+      assert.ok(Math.abs(geometry.title.x - 354) < 8 && Math.abs(geometry.label.x - 319) < 8, "Figure number and text spacing");
+      const image = await page.evaluate(async () => {
+        const { createOfficeEngine } = await import("/dist/engine.js");
+        const engine = await createOfficeEngine();
+        try {
+          const doc = await engine.open(new Uint8Array(await (await fetch("/tests/fixtures/iccoa-original.docx")).arrayBuffer()));
+          try {
+            return (await doc.listObjects({ unitIndex: 9 })).find(o => o.id.endsWith(":14") && o.id.startsWith("docx:drawing:"))?.bounds;
+          } finally { doc.close(); }
+        } finally { engine.close(); }
+      });
+      assert.ok(image && Math.abs(image.x + image.width / 2 - 408) < 4
+        && Math.abs(image.width - 310) < 1 && Math.abs(image.height - 344) < 1, "Centered authored image extent");
+      assert.ok(Math.abs(image.y - 445) < 15, "Figure follows the continued certificate table on page 10");
+      assert.ok(geometry.title.y >= image.y + image.height && geometry.title.y - image.y - image.height < 24);
+      assert.deepEqual(errors, []);
+    });
+}
