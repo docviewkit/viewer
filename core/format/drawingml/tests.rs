@@ -15,6 +15,22 @@ mod tests {
     use crate::package::Package;
     use crate::xml::XmlAttribute;
 
+    #[test]
+    fn drawingml_body_wrap_defaults_and_explicit_values() {
+        for (value, expected) in [
+            (None, true),
+            (Some("square"), true),
+            (Some("none"), false),
+            (Some("future"), true),
+        ] {
+            let attribute = value.map(|value| XmlAttribute { name: "wrap", value });
+            assert_eq!(
+                super::drawingml_text_wrap(attribute.as_slice(), "drawing").unwrap(),
+                expected
+            );
+        }
+    }
+
     fn check_supplied_rotated_category_labels(host: &[u8], chart_part: &str) {
         let source = Package::open(
             include_bytes!("../../../tests/fixtures/chart-text-can-overlap.xlsx"),

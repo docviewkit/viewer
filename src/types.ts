@@ -459,6 +459,8 @@ export interface RenderRequest {
   readonly background?: string;
   /** Reading colors for semantic text/sheet defaults; authored colors and fixed layouts stay original. */
   readonly colorScheme?: "light" | "dark";
+  /** Display Word header and footer text at half opacity while reading the body. Defaults to false. */
+  readonly dimHeaderFooterText?: boolean;
   /** Repeated diagonal text painted over the rendered bitmap without modifying document objects. */
   readonly watermark?: string;
   /** Includes the exact text placements used by this render for selection and accessibility overlays. */

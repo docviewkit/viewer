@@ -3498,6 +3498,7 @@ export class DocViewKitViewerElement extends HTMLElement {
         scale,
         pixelRatio,
         colorScheme: this.#resolvedTheme,
+        dimHeaderFooterText: true,
         includeTextFragments: true,
         ...this.#watermarkRequest(),
         ...(unit.type === "sheet" ? { sheetSizes: this.#sheetSizeRequest(unit) } : {}),
@@ -3977,6 +3978,7 @@ export class DocViewKitViewerElement extends HTMLElement {
         scale,
         pixelRatio: Math.min(2, Math.max(1, devicePixelRatio || 1)),
         colorScheme: this.#resolvedTheme,
+        dimHeaderFooterText: true,
         includeTextFragments: true,
         ...this.#watermarkRequest(),
       }, { priority: "visible", supersedeKey: `viewer-continuous:${unitIndex}` });
@@ -4594,6 +4596,7 @@ export class DocViewKitViewerElement extends HTMLElement {
         scale,
         pixelRatio: Math.min(2, Math.max(1, devicePixelRatio || 1)),
         colorScheme: this.#resolvedTheme,
+        dimHeaderFooterText: true,
         ...this.#watermarkRequest(),
       }, {
         priority: "prefetch",

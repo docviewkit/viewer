@@ -6259,6 +6259,9 @@ function drawTextEnvelope(
   return true;
 }
 
+// Match Word's screen blend: fully covered black glyphs on white are #808080.
+const INACTIVE_WORD_TEXT_ALPHA = 127 / 255;
+
 function drawText(
   context: OffscreenCanvasRenderingContext2D,
   object: SceneObject,
@@ -6276,6 +6279,7 @@ function drawText(
   collectTextFragment?: TextFragmentCollector,
   paintStyles?: ReadonlyMap<ScenePaint, string | CanvasGradient | CanvasPattern>,
   automaticTextColor?: number,
+  dimmed = false,
 ): void {
   let sourceOffset = 0;
   const sourceRuns = visualTextRuns(object, visual).map((run, index) => {
@@ -6296,6 +6300,7 @@ function drawText(
   if ((textLayout?.warp === "text-envelope" || textLayout?.warp === "text-envelope-arc") && visual.kind === "rich-text") {
     context.save();
     try {
+      if (dimmed) context.globalAlpha *= INACTIVE_WORD_TEXT_ALPHA;
       if (drawTextEnvelope(context, object, visual.geometry, preparedRuns, textLayout, resolveFontFamily, paintStyles)) return;
     } finally { context.restore(); }
   }
@@ -6337,6 +6342,7 @@ function drawText(
   const originY = (rotated ? 0 : y) + insetTop + Math.min(0, authoredHeight) / 2
     + verticalTextOffset(textLayout?.verticalAlign, Math.max(0, authoredHeight) - availableHeight);
   context.save();
+  if (dimmed) context.globalAlpha *= INACTIVE_WORD_TEXT_ALPHA;
   context.scale(textScaleX, textScaleY);
   applyStrokeStyle(context, strokeStyle);
   if (horizontalOverflow === "clip" || verticalOverflow !== "overflow") {
@@ -7112,6 +7118,9 @@ export class SceneRenderer {
     if (request.colorScheme !== undefined && request.colorScheme !== "light" && request.colorScheme !== "dark") {
       throw new OfficeEngineError("INVALID_RENDER_REQUEST", "colorScheme must be light or dark");
     }
+    if (request.dimHeaderFooterText !== undefined && typeof request.dimHeaderFooterText !== "boolean") {
+      throw new OfficeEngineError("INVALID_RENDER_REQUEST", "dimHeaderFooterText must be a boolean");
+    }
     const watermark = request.watermark?.trim();
     const extent = mappers === undefined ? unit : sheetContentExtent(unit, mappers);
     const viewport = request.viewport ?? {
@@ -7138,6 +7147,7 @@ export class SceneRenderer {
     const unitObjects = this.#objectsByUnit.get(unit.index);
     // Binary Office and fixed layouts retain their colors until automatic-color provenance is available.
     const dark = request.colorScheme === "dark" && this.#format !== undefined && supportsReadingColors(this.#format);
+    const dimHeaderFooterText = request.dimHeaderFooterText === true && (this.#format === "docx" || this.#format === "doc");
     const background = request.background ?? (dark ? "#1a1a1a" : "#ffffff");
     const pdfPage = unitObjects?.some(({ source }) => source.format === "pdf") === true;
     const pdfUnit = pdfPage && unitObjects?.some(({ source, visual }) => (
@@ -7180,6 +7190,7 @@ export class SceneRenderer {
       pixelRatio,
       background,
       dark,
+      dimHeaderFooterText,
       watermark ?? "",
       request.includeTextFragments === true,
       unit.type === "sheet" ? sheetSizeCacheKey(request) : "",
@@ -7729,6 +7740,8 @@ export class SceneRenderer {
               collectTextFragment,
               glyphPaintStyles,
               automaticTextColor,
+              // Story IDs come from the section relationship and include nested text boxes.
+              dimHeaderFooterText && /^docx?:(?:header|footer)(?::|-drawing:)/u.test(object.id),
             );
             if (advancedEffects.some(({ threeD }) => threeD !== undefined)) {
               drawWithAdvancedEffects(context, object, advancedEffects, drawShape, "full", prepareAdvancedSurface);

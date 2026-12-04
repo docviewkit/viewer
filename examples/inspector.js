@@ -1053,6 +1053,7 @@ async function renderUnitThumbnail(officeDocument, unit, expectedSession, expect
       unitIndex: unit.index,
       scale: thumbnailScale(unit),
       pixelRatio: Math.min(Math.max(window.devicePixelRatio || 1, 1), 2),
+      dimHeaderFooterText: true,
       background: "#ffffff",
     }, {
       priority: "prefetch",
@@ -2266,6 +2267,7 @@ async function renderContinuousPage(unitIndex, revision = state.continuousRevisi
       unitIndex,
       scale: record.scale,
       pixelRatio,
+      dimHeaderFooterText: true,
       background: "#ffffff",
     }, {
       priority: "visible",
@@ -2495,6 +2497,7 @@ async function renderCurrentUnit(expectedSession = state.sessionRevision) {
       ...(viewport === undefined ? {} : { viewport }),
       scale,
       pixelRatio,
+      dimHeaderFooterText: true,
       background: "#ffffff",
       ...(unit.type === "sheet" ? { sheetSizes: sheetSizeRequest(unit) } : {}),
     }, {

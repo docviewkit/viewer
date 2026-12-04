@@ -6592,8 +6592,7 @@ fn parse_worksheet_drawing(
                                     Some("b") => TextVerticalAlign::Bottom,
                                     _ => TextVerticalAlign::Top,
                                 };
-                            active.wrap = optional_attribute(&attributes, "wrap", part)?.as_deref()
-                                != Some("none");
+                            active.wrap = super::drawingml::drawingml_text_wrap(&attributes, part)?;
                         } else if local == "scene3d"
                             && (active.properties_depth.is_some()
                                 || active.text_body_depth.is_some())
@@ -13093,7 +13092,7 @@ mod tests {
                 <a:solidFill><a:srgbClr val="4472C4"/></a:solidFill>
                 <a:effectLst><a:outerShdw sx="90000" sy="-19000"><a:prstClr val="black"><a:alpha val="10000"/></a:prstClr></a:outerShdw></a:effectLst>
               </xdr:spPr>
-              <xdr:txBody><a:bodyPr anchor="ctr"/><a:p><a:pPr algn="ctr"/><a:r><a:rPr sz="1200" b="1"/><a:t>Project Manager</a:t></a:r></a:p></xdr:txBody>
+              <xdr:txBody><a:bodyPr anchor="ctr" wrap="none"/><a:p><a:pPr algn="ctr"/><a:r><a:rPr sz="1200" b="1"/><a:t>Project Manager</a:t></a:r></a:p></xdr:txBody>
             </xdr:sp>
           </xdr:twoCellAnchor>
           <xdr:twoCellAnchor>
@@ -13128,6 +13127,7 @@ mod tests {
         let super::DrawingPayload::Shape(shape) = &drawings[0].payload else {
             panic!("worksheet shape payload was lost");
         };
+        assert!(!shape.wrap);
         assert_eq!(shape.fill, super::Paint::Solid(0x4472_c4ff));
         assert_eq!(
             shape.outer_shadow.as_ref().map(|effect| effect.scale_y),

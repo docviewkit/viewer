@@ -6526,9 +6526,7 @@ fn parse_presentation_part(
                                     Some("ellipsis") => TextVerticalOverflow::Ellipsis,
                                     _ => TextVerticalOverflow::Overflow,
                                 };
-                            current.text_wrap = string_attribute(&attributes, "wrap", part)?
-                                .as_deref()
-                                != Some("none");
+                            current.text_wrap = super::drawingml::drawingml_text_wrap(&attributes, part)?;
                             current.text_inset_left = signed_numeric_attribute(&attributes, "lIns", part)?
                                 .map_or(current.text_inset_left, |value| value as f32 / EMU_PER_CSS_PIXEL);
                             current.text_inset_right = signed_numeric_attribute(&attributes, "rIns", part)?
@@ -23246,7 +23244,7 @@ mod tests {
           <p:sp>
             <p:nvSpPr><p:cNvPr id="11"/></p:nvSpPr>
             <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="3810000" cy="1905000"/></a:xfrm></p:spPr>
-            <p:txBody><a:bodyPr/><a:lstStyle/><a:p>
+            <p:txBody><a:bodyPr wrap="none"/><a:lstStyle/><a:p>
               <a:pPr algn="ctr" marL="95250"><a:lnSpc><a:spcPct val="125000"/></a:lnSpc></a:pPr>
               <a:r><a:rPr sz="1200" b="1"><a:latin typeface="Segoe UI"/></a:rPr><a:t>SWE.1</a:t></a:r>
               <a:br/>
@@ -23272,6 +23270,7 @@ mod tests {
         let Visual::TextLayout { layout, visual } = &shape.visual else {
             panic!("shape text uses a text layout");
         };
+        assert!(!layout.wrap);
         assert_eq!(layout.paragraphs.len(), 1, "a:br is not a paragraph break");
         assert_eq!(layout.paragraphs[0].align, crate::model::TextAlign::Center);
         assert!((layout.paragraphs[0].margin_left - 10.0).abs() < 0.001);

@@ -2127,6 +2127,7 @@ struct EquationBox {
 
 #[derive(Clone, Debug)]
 struct Paragraph {
+    wrap: bool,
     note_separator: Option<TextStyle>,
     compress_punctuation: bool,
     index: u32,
@@ -2279,6 +2280,7 @@ impl Paragraph {
             paragraph_id,
             text: String::new(),
             text_length: 0,
+            wrap: true,
             page_breaks: Vec::new(),
             clear_breaks: Vec::new(),
             page_break_before: false,
@@ -3258,7 +3260,7 @@ impl Paragraph {
                     || drawing.y.is_some()
                     || drawing.vml_horizontal_rule.is_some()
                     || drawing.vml_center_horizontal
-                    || drawing.vml_center_vertical
+                    || drawing.vertical_anchor == Some(TextVerticalAlign::Center)
                     || drawing.fit_shape_to_text
                     || drawing.embedded_object_relationship_id.is_some()
             })
@@ -3790,6 +3792,7 @@ struct Drawing {
     inset_bottom: f32,
     inset_left: f32,
     text_box_vertical_align: TextVerticalAlign,
+    text_box_wrap: bool,
     omitted: bool,
     z_index: Option<i32>,
     wordprocessing_shape: bool,
@@ -3821,7 +3824,7 @@ struct Drawing {
     vml_rotation_degrees: f32,
     text_orientation: TextOrientation,
     vml_center_horizontal: bool,
-    vml_center_vertical: bool,
+    vertical_anchor: Option<TextVerticalAlign>,
     fit_shape_to_text: bool,
     wordprocessing_shape_auto_fit: bool,
     relative_width_fraction: Option<f32>,
@@ -3831,7 +3834,6 @@ struct Drawing {
     y_fraction: Option<f32>,
     horizontal_centered: bool,
     layout_in_cell: bool,
-    vertical_centered: bool,
     vml_horizontal_rule: Option<(f32, TextAlign)>,
 }
 
@@ -3866,6 +3868,7 @@ impl Drawing {
             inset_bottom: 4.8,
             inset_left: 9.6,
             text_box_vertical_align: TextVerticalAlign::Top,
+            text_box_wrap: true,
             omitted: false,
             z_index: None,
             wordprocessing_shape: false,
@@ -3897,7 +3900,7 @@ impl Drawing {
             vml_rotation_degrees: 0.0,
             text_orientation: TextOrientation::Horizontal,
             vml_center_horizontal: false,
-            vml_center_vertical: false,
+            vertical_anchor: None,
             fit_shape_to_text: false,
             wordprocessing_shape_auto_fit: false,
             relative_width_fraction: None,
@@ -3907,9 +3910,43 @@ impl Drawing {
             y_fraction: None,
             horizontal_centered: false,
             layout_in_cell: true,
-            vertical_centered: false,
             vml_horizontal_rule: None,
         }
+    }
+
+    fn page_aligned_y(&self, page: PageSpec, height: f32) -> Option<f32> {
+        match self.vertical_anchor? {
+            TextVerticalAlign::Center => Some((page.height - height) / 2.0),
+            TextVerticalAlign::Top if self.y_relative_from == DrawingVerticalReference::Page => {
+                Some(0.0)
+            }
+            TextVerticalAlign::Bottom if self.y_relative_from == DrawingVerticalReference::Page => {
+                Some(page.height - height)
+            }
+            _ => None,
+        }
+    }
+
+    fn anchored_x(&self, page: PageSpec, width: f32) -> f32 {
+        if self.horizontal_centered || self.vml_center_horizontal {
+            (page.width - width) / 2.0
+        } else {
+            self.x_fraction
+                .map(|fraction| page.width * fraction)
+                .or(self.x)
+                .unwrap_or(0.0)
+        }
+    }
+
+    fn anchored_y(&self, page: PageSpec, origin: f32, height: f32) -> f32 {
+        self.page_aligned_y(page, height).unwrap_or_else(|| {
+            let offset = self
+                .y_fraction
+                .map(|fraction| page.height * fraction)
+                .or(self.y)
+                .unwrap_or(0.0);
+            self.y_relative_from.resolve(page, origin, offset)
+        })
     }
 
     fn layout_width(&self, available_width: f32) -> f32 {
@@ -3927,6 +3964,18 @@ impl Drawing {
                 available_width
             })
             .max(1.0)
+    }
+
+    fn finish_text_box(&mut self) {
+        if !self.text_box_wrap
+            && let Some(text_box) = &mut self.text_box
+        {
+            for block in &mut text_box.blocks {
+                if let Block::Paragraph(paragraph) = block {
+                    paragraph.wrap = false;
+                }
+            }
+        }
     }
 
     fn horizontal_rule_offset(&self, available_width: f32, width: f32) -> Option<f32> {
@@ -5355,6 +5404,15 @@ fn parse_document_xml(
     )
 }
 
+fn drawing_vertical_anchor(value: &str) -> Option<TextVerticalAlign> {
+    match value {
+        "center" => Some(TextVerticalAlign::Center),
+        "top" => Some(TextVerticalAlign::Top),
+        "bottom" => Some(TextVerticalAlign::Bottom),
+        _ => None,
+    }
+}
+
 fn apply_vml_image_style(drawing: &mut Drawing, style: &str, part: &str) -> Result<(), Diagnostic> {
     for declaration in style.split(';') {
         let Some((name, value)) = declaration.split_once(':') else {
@@ -5392,7 +5450,12 @@ fn apply_vml_image_style(drawing: &mut Drawing, style: &str, part: &str) -> Resu
                 };
             }
             "mso-position-vertical" => {
-                drawing.vml_center_vertical = value.eq_ignore_ascii_case("center");
+                drawing.vertical_anchor = drawing_vertical_anchor(&value.to_ascii_lowercase());
+            }
+            "mso-wrap-style" => drawing.text_box_wrap = !value.eq_ignore_ascii_case("none"),
+            "v-text-anchor" => {
+                drawing.text_box_vertical_align =
+                    drawing_vertical_anchor(value).unwrap_or(TextVerticalAlign::Top);
             }
             "mso-wrap-distance-top" => drawing.distance_top = parse_vml_length(value, part)?,
             "mso-wrap-distance-right" => drawing.distance_right = parse_vml_length(value, part)?,
@@ -6380,6 +6443,7 @@ fn parse_document_xml_with_styles(
                                 format_error(part, "VML text box has no parent drawing")
                             })?;
                             drawing.text_box = Some(text_box);
+                            drawing.finish_text_box();
                             vml.hidden_text_box_depth = (!empty).then_some(depth);
                         }
                         "fill" | "imagedata" => {
@@ -9200,6 +9264,7 @@ fn parse_document_xml_with_styles(
                         if let Some(value) = optional_i32(&attributes, "lIns", part)? {
                             drawing.drawing.inset_left = (value as f32 / EMU_PER_CSS_PIXEL).max(0.0);
                         }
+                        drawing.drawing.text_box_wrap = super::drawingml::drawingml_text_wrap(&attributes, part)?;
                         drawing.drawing.text_box_vertical_align =
                             match optional_attribute(&attributes, "anchor", part)?.as_deref() {
                                 Some("ctr") => TextVerticalAlign::Center,
@@ -9548,7 +9613,7 @@ fn parse_document_xml_with_styles(
                                 if drawing.horizontal_position_depth.is_some() {
                                     drawing.drawing.horizontal_centered = centered;
                                 } else if drawing.vertical_position_depth.is_some() {
-                                    drawing.drawing.vertical_centered = centered;
+                                    drawing.drawing.vertical_anchor = drawing_vertical_anchor(drawing.position_offset.trim());
                                 }
                             } else if drawing.position_value_is_percentage {
                                 let fraction = parse_docx_percentage(
@@ -9736,6 +9801,7 @@ fn parse_document_xml_with_styles(
                                 }
                             }
                             if let Some(parent) = drawing.group_shape_parent.take() {
+                                drawing.drawing.finish_text_box();
                                 let child = std::mem::replace(&mut drawing.drawing, parent);
                                 drawing.drawing.group_text_boxes.push(child);
                             }
@@ -9760,6 +9826,7 @@ fn parse_document_xml_with_styles(
                             let paragraph = paragraph.as_mut().ok_or_else(|| {
                                 format_error(part, "DOCX paragraph parser state is inconsistent")
                             })?;
+                            drawing.drawing.finish_text_box();
                             paragraph.paragraph.drawings.push(drawing.drawing);
                         }
                     }
@@ -16673,14 +16740,11 @@ impl Layout<'_> {
                     drawing.horizontal_rule_offset(paragraph_width, drawing_width)
                 {
                     offset
-                } else if drawing.vml_center_horizontal || drawing.horizontal_centered {
-                    (self.page.width - drawing_width) / 2.0
-                } else if drawing.floating {
-                    drawing
-                        .x_fraction
-                        .map(|fraction| self.page.width * fraction)
-                        .or(drawing.x)
-                        .unwrap_or(0.0)
+                } else if drawing.floating
+                    || drawing.vml_center_horizontal
+                    || drawing.horizontal_centered
+                {
+                    drawing.anchored_x(self.page, drawing_width)
                 } else if standalone && paragraph.align == TextAlign::Center {
                     (paragraph_width - drawing_width) / 2.0
                 } else if standalone && paragraph.align == TextAlign::End {
@@ -16707,18 +16771,8 @@ impl Layout<'_> {
                     } else {
                         paragraph_x + drawing_x
                     },
-                    y: if drawing.vml_center_vertical || drawing.vertical_centered {
-                        (self.page.height - drawing_height) / 2.0
-                    } else if drawing.floating {
-                        drawing.y_relative_from.resolve(
-                            self.page,
-                            paragraph_y,
-                            drawing
-                                .y_fraction
-                                .map(|fraction| self.page.height * fraction)
-                                .or(drawing.y)
-                                .unwrap_or(0.0),
-                        )
+                    y: if drawing.floating {
+                        drawing.anchored_y(self.page, paragraph_y, drawing_height)
                     } else {
                         paragraph_y + drawing.y.unwrap_or(0.0)
                     },
@@ -17373,11 +17427,7 @@ impl Layout<'_> {
                                 x + drawing_x
                             },
                             y: if drawing.floating {
-                                drawing.y_relative_from.resolve(
-                                    flow.page,
-                                    y,
-                                    drawing.y.unwrap_or(0.0),
-                                )
+                                drawing.anchored_y(flow.page, y, drawing_height)
                             } else {
                                 y + drawing.y.unwrap_or(0.0)
                             },
@@ -18049,7 +18099,7 @@ impl Layout<'_> {
                 for (early, late) in floating.drawings.iter_mut().zip(&mut deferred.drawings) {
                     let follows_paragraph = early.wrap == DrawingWrap::None
                         && early.y_relative_from == DrawingVerticalReference::Default
-                        && !early.vml_center_vertical;
+                        && early.vertical_anchor != Some(TextVerticalAlign::Center);
                     early.omitted |= follows_paragraph;
                     late.omitted |= !follows_paragraph;
                 }
@@ -18830,8 +18880,8 @@ impl Layout<'_> {
                 } else {
                     frame.y_from(self.cursor_y)
                 }
-            } else if drawing.vml_center_vertical || drawing.vertical_centered {
-                (self.page.height - height) / 2.0
+            } else if let Some(y) = drawing.page_aligned_y(self.page, height) {
+                y
             } else if drawing.floating {
                 let anchor_y = if drawing.y_relative_from == DrawingVerticalReference::Line {
                     let ranges = paragraph_line_ranges(
@@ -22086,6 +22136,8 @@ impl Layout<'_> {
         let unit_index = self
             .unit_index
             .ok_or_else(|| format_error(&self.part, "DOCX layout has no active page"))?;
+        let story_group =
+            story.is_some() && self.objects[parent_numeric_id as usize].kind == ObjectKind::Group;
         let mut inline_y = y;
         let inline_layout = paragraph.inline_drawing_layout(maximum_width);
         for (drawing_index, drawing) in paragraph.drawings.iter().enumerate() {
@@ -22100,9 +22152,15 @@ impl Layout<'_> {
                 |bounds| bounds.width,
             );
             let image_y = inline_bounds.map_or(inline_y, |bounds| y + bounds.y);
-            let height = self
-                .drawing_layout_height(drawing, width)?
-                .min((y + maximum_height - image_y).max(1.0));
+            // A top-level story drawing may be positioned against the page even
+            // when a sibling table makes its paragraph part of a story group.
+            let page_anchored = story_group
+                && drawing.floating
+                && drawing.y_relative_from == DrawingVerticalReference::Page;
+            let mut height = self.drawing_layout_height(drawing, width)?;
+            if !page_anchored {
+                height = height.min((y + maximum_height - image_y).max(1.0));
+            }
             let stable_id = format!(
                 "{parent_stable_id}:drawing:{}:{}",
                 paragraph.index,
@@ -22120,6 +22178,12 @@ impl Layout<'_> {
                 width,
                 height,
             };
+            if page_anchored {
+                bounds.y = drawing.anchored_y(self.page, y, height);
+            }
+            if story_group && drawing.floating && drawing.x_relative_to_page {
+                bounds.x = drawing.anchored_x(self.page, width);
+            }
             if let Some(inline) = inline_bounds {
                 bounds.x = x + inline.x;
                 bounds.y = image_y;
@@ -25279,11 +25343,7 @@ impl Layout<'_> {
                 } else {
                     self.column_x()
                 } + drawing.x.unwrap_or(0.0);
-                bounds.y = drawing.y_relative_from.resolve(
-                    self.page,
-                    paragraph_y,
-                    drawing.y.unwrap_or(0.0),
-                );
+                bounds.y = drawing.anchored_y(self.page, paragraph_y, height);
             }
             if let Some(inline) = inline_bounds {
                 bounds.x = x + inline.x;
@@ -25508,6 +25568,7 @@ fn paragraph_visual(
         });
     Visual::TextLayout {
         layout: TextLayout {
+            wrap: paragraph.wrap,
             line_breaks,
             compress_punctuation: paragraph.compress_punctuation,
             direction: paragraph.direction,
@@ -26378,6 +26439,23 @@ fn paragraph_line_ranges_from(
         compression: f32,
     }
 
+    if !paragraph.wrap {
+        let mut start = range_start;
+        let mut ranges = Vec::new();
+        for (index, _) in paragraph
+            .text
+            .chars()
+            .enumerate()
+            .skip(start as usize)
+            .filter(|(_, c)| *c == '\n')
+        {
+            let end = index as u32 + 1;
+            ranges.push((start, end));
+            start = end;
+        }
+        ranges.push((start, paragraph.text_length));
+        return ranges;
+    }
     let characters = paragraph.text.chars().collect::<Vec<_>>();
     let glyphs = paragraph.glyphs().collect::<Vec<_>>();
     let mut tokens = Vec::new();
@@ -30878,7 +30956,10 @@ mod tests {
             Some("CONFIDENTIAL")
         );
         assert!(paragraph.drawings[0].vml_center_horizontal);
-        assert!(paragraph.drawings[0].vml_center_vertical);
+        assert_eq!(
+            paragraph.drawings[0].vertical_anchor,
+            Some(super::TextVerticalAlign::Center)
+        );
     }
 
     #[test]
@@ -31713,6 +31794,94 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(footer_text, ["i", "๑", "1"]);
+    }
+
+    #[test]
+    fn supplied_footer_anchors_unwrapped_text_box_to_the_bottom_of_the_page() {
+        // Only the original footer and its modern/legacy shape geometry are retained.
+        let source = Package::open(
+            include_bytes!("../../tests/fixtures/word-page-bottom-footer.docx"),
+            Limits::default(),
+        )
+        .unwrap();
+        let footer =
+            String::from_utf8(source.required_part("word/footer1.xml").unwrap().into_vec())
+                .unwrap();
+        let fallback = footer
+            .split_once("<mc:Fallback>")
+            .unwrap()
+            .1
+            .split_once("</mc:Fallback>")
+            .unwrap()
+            .0;
+        let (before_choice, choice) = footer.split_once("<mc:AlternateContent>").unwrap();
+        let after_choice = choice.split_once("</mc:AlternateContent>").unwrap().1;
+        let legacy_footer = format!("{before_choice}{fallback}{after_choice}");
+
+        // A sibling table routes the same page anchor through structured story layout.
+        let table_footer = footer.replace("</w:ftr>", "<w:tbl><w:tblGrid><w:gridCol w:w=\"900\"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Table</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:ftr>");
+        let manual_break = footer.replace(
+            "JOYNEXT-Internal  </w:t>",
+            "JOYNEXT-</w:t><w:br/><w:t>Internal  </w:t>",
+        );
+        for (xml, label, lines) in [
+            (&footer, "JOYNEXT-Internal", 1.0),
+            (&legacy_footer, "JOYNEXT-Internal", 1.0),
+            (&table_footer, "JOYNEXT-Internal", 1.0),
+            (&manual_break, "JOYNEXT-\nInternal", 2.0),
+        ] {
+            let bytes = stored_zip(&[
+                (PART, &source.required_part(PART).unwrap()),
+                (
+                    "word/_rels/document.xml.rels",
+                    &source
+                        .required_part("word/_rels/document.xml.rels")
+                        .unwrap(),
+                ),
+                ("word/footer1.xml", xml.as_bytes()),
+            ]);
+            let package = Package::open(&bytes, Limits::default()).unwrap();
+            let document = parse(&package, PART, Vec::new()).unwrap();
+            let text = document
+                .objects
+                .iter()
+                .find(|o| {
+                    o.kind == ObjectKind::Paragraph
+                        && o.text.as_deref().is_some_and(|t| t.trim() == label)
+                })
+                .expect("footer label must be visible");
+            let drawing = &document.objects[text.parent_numeric_id.unwrap() as usize];
+            let Visual::TextLayout { layout, visual } = &text.visual else {
+                panic!("missing footer text layout");
+            };
+            let Visual::RichText {
+                runs, line_height, ..
+            } = visual.as_ref()
+            else {
+                panic!("missing footer text style");
+            };
+            assert!(
+                (drawing.bounds.y + drawing.bounds.height - 1056.0).abs() < 0.01,
+                "footer box {:?}, label {:?}, wraps {}",
+                drawing.bounds,
+                text.bounds,
+                layout.wrap
+            );
+            assert!(!layout.wrap);
+            assert!((text.bounds.y + text.bounds.height - 1036.0).abs() < 0.01);
+            assert!((text.bounds.x - 26.6667).abs() < 0.01);
+            assert!((text.bounds.height - line_height * lines).abs() < 0.01);
+            assert_eq!(runs[0].color, 0x0000_00ff);
+            assert!((runs[0].font_size - 7.0 * super::POINTS_TO_CSS_PIXELS).abs() < 0.01);
+            assert_eq!(
+                document
+                    .objects
+                    .iter()
+                    .filter(|o| o.text.as_deref() == Some("Body"))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]

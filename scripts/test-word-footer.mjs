@@ -1,0 +1,156 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { createInterface } from "node:readline";
+import { after, before, test } from "node:test";
+import { chromium, webkit } from "playwright-core";
+import { registerFonts } from "../dist/font.js";
+import { readZipEntries, writeZipEntries } from "./accuracy-metamorphic.mjs";
+
+const fixture = "word-page-bottom-footer.docx";
+const entries = readZipEntries(await readFile(new URL(`../tests/fixtures/${fixture}`, import.meta.url)));
+const blueFooter = writeZipEntries(entries.map(entry => {
+  if (entry.name !== "word/footer1.xml") return entry;
+  const xml = new TextDecoder().decode(entry.data).replaceAll('w:val="000000"', 'w:val="0066CC"');
+  return { ...entry, data: new TextEncoder().encode(xml) };
+}));
+
+let server, url;
+before(async () => {
+  server = spawn(process.execPath, ["scripts/serve.mjs", "--port", "0"], { stdio: ["ignore", "pipe", "inherit"] });
+  url = await new Promise((resolve, reject) => {
+    createInterface({ input: server.stdout }).once("line", line => resolve(new URL(line.split(" ").at(-1))));
+    server.once("error", reject);
+    server.once("exit", code => reject(new Error(`Viewer server exited: ${code}`)));
+  });
+});
+after(() => server?.kill());
+
+test("the footer uses Aptos space advances only for its substitutes", async () => {
+  for (const [authored, local, expected] of [
+    ["Aptos", "Helvetica Neue", 416 / 2048], ["Aptos", "Carlito", 416 / 2048],
+    ["Aptos", "Aptos", undefined], ["Aptos Narrow", "Helvetica Neue", undefined],
+  ]) {
+    const fonts = await registerFonts([], 100, {
+      FontFace: class {
+        constructor(_family, source) { this.source = source; }
+        async load() {
+          if (this.source !== `local("${local}")`) throw new Error("Font unavailable");
+          return this;
+        }
+      },
+      fontSet: { add() {}, delete() {}, check() { return true; } },
+    }, undefined, [], [authored], {
+      policy: "local-first", fontAlternateNames: [{ family: authored, names: ["Helvetica Neue"] }],
+    });
+    assert.equal(fonts.resolve(authored).spaceAdvanceEm, expected, `${authored} → ${local}`);
+    fonts.close();
+  }
+});
+
+// Compare the actual colors on the white page. The fixture's only marks are Body and the anchored footer.
+function installPageSampler() {
+  window.sampleWordPage = image => {
+    const canvas = document.createElement("canvas");
+    canvas.width = image.naturalWidth || image.width;
+    canvas.height = image.naturalHeight || image.height;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "white";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(image, 0, 0);
+    function strip(top, bottom) {
+      const y = Math.floor(canvas.height * top);
+      const height = Math.ceil(canvas.height * bottom) - y;
+      const width = Math.ceil(canvas.width / 3);
+      const { data } = ctx.getImageData(0, y, width, height);
+      let darkest = [255, 255, 255];
+      let lines = 0;
+      let previousInk = false;
+      for (let row = 0; row < height; row++) {
+        let ink = false;
+        for (let col = 0; col < width; col++) {
+          const i = (row * width + col) * 4;
+          if (data[i] < darkest[0]) darkest = [data[i], data[i + 1], data[i + 2]];
+          if (data[i] < 235) ink = true;
+        }
+        if (ink && !previousInk) lines++;
+        previousInk = ink;
+      }
+      return { darkest, lines };
+    }
+    return { top: strip(0, .06), body: strip(.06, .25), bottom: strip(.94, 1) };
+  };
+}
+
+function checkPage(page, expectedInk, label) {
+  assert.equal(page.top.lines, 0, `${label}: unexpected text in top margin`);
+  assert.equal(page.bottom.lines, 1, `${label}: footer must fit on one line`);
+  assert.ok(page.body.darkest.every(c => c < 20), `${label}: body text must stay black`);
+  assert.ok(page.bottom.darkest.every((c, i) => Math.abs(c - expectedInk[i]) < 16),
+    `${label}: expected ${expectedInk}, got ${page.bottom.darkest}`);
+}
+
+for (const browserType of [chromium, webkit]) {
+  test(`${browserType.name()} paints anchored Word footer text in the screen and authored colors`, { timeout: 45_000 }, async t => {
+    const browser = await browserType.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1250, height: 1400 } });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    page.on("console", message => { if (message.type() === "error") errors.push(message.text()); });
+    await page.addInitScript(installPageSampler);
+    await page.route("**/tests/fixtures/blue-footer.docx", route => route.fulfill({ body: Buffer.from(blueFooter) }));
+    for (const [file, authored, muted] of [
+      [fixture, [0, 0, 0], [128, 128, 128]],
+      ["blue-footer.docx", [0, 102, 204], [128, 179, 230]],
+    ]) {
+      await page.goto(new URL(`examples/viewer.html?fixture=${file}`, url).href);
+      await page.waitForFunction(() => document.documentElement.dataset.ready === "true");
+      checkPage(await page.locator(".surface").evaluate(canvas => window.sampleWordPage(canvas)), muted, `${file} Viewer`);
+      const samples = await page.evaluate(async name => {
+        const { createOfficeEngine } = await import("/dist/engine.js");
+        const engine = await createOfficeEngine();
+        const doc = await engine.open(new Uint8Array(await (await fetch(`/tests/fixtures/${name}`)).arrayBuffer()));
+        try {
+          const samples = [];
+          for (const options of [{}, { dimHeaderFooterText: true }, { dimHeaderFooterText: false }]) {
+            const frame = await doc.render({ unitIndex: 0, scale: 2, includeTextFragments: true, ...options });
+            try {
+              const fragments = frame.textFragments;
+              const footer = fragments.find(fragment => fragment.text.includes("JOYNEXT"));
+              samples.push({
+                text: fragments.map(fragment => fragment.text).join(""),
+                footerX: footer?.transform.e,
+                pixels: window.sampleWordPage(frame.bitmap),
+              });
+            } finally { frame.bitmap.close(); }
+          }
+          return samples;
+        } finally { doc.close(); engine.close(); }
+      }, file);
+      for (const [index, { text, footerX, pixels }] of samples.entries()) {
+        assert.match(text, /Body/);
+        assert.match(text, /JOYNEXT-Internal/);
+        // Microsoft Word places the J at 49.78 pt on this US Letter page.
+        assert.ok(Math.abs(footerX - 66.37) < 1.5, `Footer starts at ${footerX} CSS px`);
+        checkPage(pixels, index === 1 ? muted : authored, `${file} SDK render ${index}`);
+      }
+      await page.evaluate(() => {
+        const observer = new MutationObserver(() => {
+          const frame = document.querySelector("body > iframe");
+          if (!frame?.contentWindow) return;
+          observer.disconnect();
+          // Sample the images handed to the print dialog without opening a native dialog.
+          frame.contentWindow.print = () => { frame.dataset.printReady = "true"; };
+        });
+        observer.observe(document.body, { childList: true });
+        document.querySelector("#viewer").shadowRoot.querySelector('[data-action="print"]').click();
+      });
+      const printFrame = page.locator('body > iframe[data-print-ready="true"]');
+      await printFrame.waitFor({ state: "attached", timeout: 10_000 });
+      const printed = await printFrame.evaluate(frame => window.sampleWordPage(frame.contentDocument.querySelector(".print-page img")));
+      checkPage(printed, authored, `${file} print`);
+    }
+    assert.deepEqual(errors, []);
+  });
+}

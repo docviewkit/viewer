@@ -1428,17 +1428,24 @@ export class RegisteredFonts implements RuntimeFontResolver {
 
   resolveFace(face: FontFaceResolutionRequest): ResolvedFontFace {
     const normalizedFamily = normalizeFamily(face.family);
+    const resolved = this.#lookupFace(face, normalizedFamily);
+    // Aptos gives U+0020 416 units per 2048 em in regular, bold and italic.
+    const substituted = resolved.source === "fallback" || resolved.alternateFamily !== undefined;
+    return substituted && normalizedFamily === "aptos" && face.stretch === "normal"
+      ? Object.freeze({ ...resolved, spaceAdvanceEm: 416 / 2048 })
+      : resolved;
+  }
+
+  #lookupFace(face: FontFaceResolutionRequest, normalizedFamily: string): ResolvedFontFace {
     const exact = this.#resolutions.get(exactFaceKey(face));
     if (exact !== undefined && (exact.source !== "fallback" || exact.alternateFamily !== undefined)) return exact;
     const familyDefault = this.#familyDefaults.get(normalizedFamily);
     if (familyDefault !== undefined && familyDefault.source !== "fallback") {
       return Object.freeze({
-        family: familyDefault.family,
+        ...familyDefault,
         style: face.style,
         weight: face.weight,
         stretch: face.stretch,
-        source: familyDefault.source,
-        ...(familyDefault.spaceAdvanceEm === undefined ? {} : { spaceAdvanceEm: familyDefault.spaceAdvanceEm }),
       });
     }
     for (const family of this.#fontAlternateNames.get(normalizedFamily) ?? []) {
@@ -2617,7 +2624,7 @@ async function resolveLocalFonts(
         // quarter-em spaces. Keep form blanks stable without stretching glyphs.
         /^(?:宋体|新宋体|simsun|nsimsun)$/iu.test(requested.family)
           && /^(?:stsong|songti sc)$/iu.test(localFamily) ? 0.5 : undefined,
-        declared ? localFamily : undefined,
+        exact ? undefined : localFamily,
       );
     }
   }

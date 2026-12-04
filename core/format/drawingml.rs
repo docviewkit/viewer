@@ -28,6 +28,13 @@ use super::{excel_serial_date, excel_serial_from_date, local_name};
 
 const EMU_PER_CSS_PIXEL: f32 = 9_525.0;
 
+pub(super) fn drawingml_text_wrap(
+    attributes: &[XmlAttribute<'_>],
+    part: &str,
+) -> Result<bool, Diagnostic> {
+    Ok(string_attribute(attributes, "wrap", part)?.as_deref() != Some("none"))
+}
+
 // A ChartML/ChartEx choice owns its data rendering, including an explicit
 // diagnostic placeholder when data is unavailable. Its fallback bitmap is
 // never an alternative final chart in either presentation or worksheet hosts.
