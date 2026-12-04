@@ -762,7 +762,7 @@ struct SectionState {
     footers: StoryVariants,
     title_page: bool,
     start: SectionStart,
-    page_numbering: Option<PageNumbering>,
+    page_numbering: PageNumbering,
     line_numbering: Option<LineNumbering>,
 }
 
@@ -781,8 +781,9 @@ enum SectionStart {
     EvenPage,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum PageNumberFormat {
+    #[default]
     Decimal,
     LowerRoman,
     UpperRoman,
@@ -791,7 +792,7 @@ enum PageNumberFormat {
     ThaiNumbers,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct PageNumbering {
     format: PageNumberFormat,
     start: Option<u32>,
@@ -885,7 +886,7 @@ impl SectionState {
             footers: StoryVariants::default(),
             title_page: false,
             start: SectionStart::NextPage,
-            page_numbering: None,
+            page_numbering: PageNumbering::default(),
             line_numbering: None,
         }
     }
@@ -7094,7 +7095,7 @@ fn parse_document_xml_with_styles(
                             .ok_or_else(|| {
                                 format_error(part, "DOCX section parser state is inconsistent")
                             })?
-                            .page_numbering = Some(PageNumbering { format, start });
+                            .page_numbering = PageNumbering { format, start };
                     }
                     "lnNumType" if section.is_some() => {
                         let start = optional_attribute(&attributes, "start", part)?
@@ -15467,7 +15468,6 @@ struct Layout<'a> {
     section_page_count: u32,
     page_labels: Vec<(u32, PageNumberFormat)>,
     page_number: u32,
-    page_number_format: PageNumberFormat,
     field_date_time: Option<FieldDateTime>,
     numbering: NumberingDefinitions,
     even_and_odd_headers: bool,
@@ -15716,13 +15716,10 @@ fn layout_document_with_font_metrics_at(
     let (bookmarks, page_references, hyperlinks) = page_reference_metadata(&blocks);
     let (balanced_column_heights, balanced_single_paragraphs) =
         balanced_column_heights(&sections, &blocks, font_metrics);
-    let initial_page_numbering = sections
+    let first_page_number = sections
         .first()
-        .and_then(|section| section.page_numbering)
-        .unwrap_or(PageNumbering {
-            format: PageNumberFormat::Decimal,
-            start: Some(1),
-        });
+        .and_then(|section| section.page_numbering.start)
+        .unwrap_or(1);
     let initial_line_number = sections
         .first()
         .and_then(|section| section.line_numbering)
@@ -15746,8 +15743,7 @@ fn layout_document_with_font_metrics_at(
         active_section_index: 0,
         section_page_count: 0,
         page_labels: Vec::new(),
-        page_number: initial_page_numbering.start.unwrap_or(1),
-        page_number_format: initial_page_numbering.format,
+        page_number: first_page_number,
         field_date_time,
         numbering,
         even_and_odd_headers,
@@ -16494,16 +16490,12 @@ impl Layout<'_> {
             .get(self.active_section_index)
             .ok_or_else(|| format_error(&self.part, "DOCX section mapping is missing"))?;
         let start = section.start;
-        let page_numbering = section.page_numbering;
         self.page = section.spec.for_page(self.unit_index.unwrap_or(0) as usize);
         self.page.validate(self.limits, &self.part)?;
         self.body_bottom = self.page_body_bottom;
         self.section_page_count = 0;
-        if let Some(numbering) = page_numbering {
-            self.page_number_format = numbering.format;
-            if let Some(start) = numbering.start {
-                self.page_number = start;
-            }
+        if let Some(start) = section.page_numbering.start {
+            self.page_number = start;
         }
         match start {
             SectionStart::Continuous
@@ -16594,12 +16586,14 @@ impl Layout<'_> {
         self.frame_offsets.clear();
         self.floating_wrap_regions.clear();
         let section_page_index = self.section_page_count;
-        let page_number = format_page_number(self.page_number, self.page_number_format);
+        let format = self.sections[self.active_section_index]
+            .page_numbering
+            .format;
+        let page_number = format_page_number(self.page_number, format);
         self.push_page_background(index)?;
         self.push_page_borders(index)?;
         self.push_active_stories(index, section_page_index, &page_number)?;
-        self.page_labels
-            .push((self.page_number, self.page_number_format));
+        self.page_labels.push((self.page_number, format));
         self.page_body_bottom = self.body_bottom;
         self.section_page_count = self
             .section_page_count
@@ -16999,6 +16993,11 @@ impl Layout<'_> {
     }
 
     fn story_paragraph_height(&self, paragraph: &Paragraph, width: f32, region_height: f32) -> f32 {
+        let width = if paragraph.frame.is_none() {
+            paragraph.layout_width(width)
+        } else {
+            width
+        };
         let line_height = paragraph.effective_line_height(self.font_metrics);
         if let Some(layout) = paragraph.inline_drawing_layout(width, self.font_metrics) {
             return layout.height.max(line_height);
@@ -17076,7 +17075,11 @@ impl Layout<'_> {
         };
         for (paragraph, height) in rendered_paragraphs.iter().zip(paragraph_heights) {
             let (paragraph_x, paragraph_y, paragraph_width) = paragraph.frame.map_or(
-                (self.page.margin_left, y, self.page.content_width()),
+                (
+                    paragraph.layout_x(self.page.margin_left),
+                    y,
+                    paragraph.layout_width(self.page.content_width()),
+                ),
                 |frame| {
                     let frame_y = frame.y_from(y);
                     if frame.width > 0.0 {
@@ -32357,6 +32360,7 @@ mod tests {
           <w:p><w:pPr><w:sectPr><w:pgNumType w:fmt="thaiNumbers" w:start="1"/><w:pgSz w:w="12240" w:h="15840"/>
             <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:footer="720"/>
           </w:sectPr></w:pPr><w:r><w:t>Thai</w:t></w:r></w:p>
+          <w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:t>Default format, continuing count</w:t></w:r></w:p>
           <w:p><w:r><w:t>Body</w:t></w:r></w:p>
           <w:sectPr><w:pgNumType w:start="1"/><w:pgSz w:w="12240" w:h="15840"/>
             <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:footer="720"/>
@@ -32383,7 +32387,7 @@ mod tests {
             .filter_map(|object| object.text.as_deref())
             .collect::<Vec<_>>();
 
-        assert_eq!(footer_text, ["i", "๑", "1"]);
+        assert_eq!(footer_text, ["i", "๑", "2", "1"]);
     }
 
     #[test]

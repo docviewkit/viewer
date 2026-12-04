@@ -325,7 +325,7 @@ test("a text-anchored glossary that cannot fit moves with its anchor paragraph",
 // Run with ICCOA_DOCX pointing to the complete supplied original. The page
 // boundaries and geometry below were read from Word's 96 dpi native export.
 for (const browserType of [chromium, webkit]) {
-  test(`${browserType.name()} paginates the original ICCOA standard and centers figure 1`,
+  test(`${browserType.name()} paginates the original ICCOA standard with Word's footers and centered figure 1`,
     { skip: !process.env.ICCOA_DOCX }, async t => {
       const bytes = await readFile(process.env.ICCOA_DOCX);
       assert.equal(createHash("sha256").update(bytes).digest("hex"),
@@ -348,6 +348,25 @@ for (const browserType of [chromium, webkit]) {
         await sheet.locator(".text-layer-fragment").first().waitFor();
         return sheet;
       }
+      const footers = [];
+      for (let number = 1; number <= 32; number++) {
+        const sheet = await renderedPage(number);
+        footers.push(await sheet.evaluate(el => {
+          const canvas = el.querySelector("canvas");
+          const left = canvas.getBoundingClientRect().left;
+          const runs = [...el.querySelectorAll('[data-object-id^="docx:footer:"] .text-layer-fragment')];
+          return {
+            text: runs.map(run => run.textContent).join("").trim(),
+            // At device scale 1 the text layer uses the rendered bitmap's pixels
+            // even while the fit-to-width viewport is resizing.
+            right: runs.length ? (runs.at(-1).getBoundingClientRect().right - left) * 794 / canvas.width : null,
+          };
+        }));
+      }
+      assert.deepEqual(footers.map(f => f.text), ["", "I", "II", "III", "IV",
+        ...Array.from({ length: 27 }, (_, i) => String(i + 5))], "Word footer on each physical page");
+      footers.slice(1).forEach(({ right }, i) => assert.ok(Math.abs(right - 703) < 3,
+        `Page ${i + 2} footer ends at ${right}, expected 703 CSS px (227 twips inside the margin)`));
       const toc = await renderedPage(2);
       assert.ok((await toc.textContent()).includes("APDU"));
       assert.ok(!(await toc.textContent()).includes("总体介绍"));
