@@ -642,6 +642,7 @@ struct PageSpec {
     gutter: f32,
     rtl_gutter: bool,
     mirror_margins: bool,
+    align_table_cell_text_to_margin: bool,
     margin_top_exact: bool,
     margin_bottom_exact: bool,
     header_distance: f32,
@@ -663,6 +664,7 @@ impl Default for PageSpec {
             gutter: 0.0,
             rtl_gutter: false,
             mirror_margins: false,
+            align_table_cell_text_to_margin: false,
             margin_top_exact: false,
             margin_bottom_exact: false,
             header_distance: DEFAULT_HEADER_FOOTER_DISTANCE_TWIPS as f32 / TWIPS_PER_CSS_PIXEL,
@@ -4420,6 +4422,7 @@ struct ParagraphState {
 #[derive(Clone, Debug)]
 struct Cell {
     grid_span: u32,
+    preferred_width_twips: Option<u32>,
     margins: CellMargins,
     horizontal_merge: HorizontalMerge,
     vertical_merge: VerticalMerge,
@@ -4629,6 +4632,38 @@ struct FloatingTablePosition {
 }
 
 impl Table {
+    // Auto-width tables can store a provisional grid even when every row
+    // explicitly specifies the same column widths. Resolve it once so height
+    // measurement, pagination and rendering all consume the same edges.
+    fn resolve_preferred_cell_grid(&mut self) {
+        let Some(first) = self.rows.first() else {
+            return;
+        };
+        // A nonuniform AutoFit grid may already account for intrinsic content
+        // (including nested tables) beyond the preferred cell widths.
+        if !self.auto_width
+            || first.cells.len() != self.column_count()
+            || (!self.fixed_layout && self.grid_widths.windows(2).any(|pair| pair[0] != pair[1]))
+        {
+            return;
+        }
+        let consistent = self.rows.iter().all(|row| {
+            row.cells.len() == first.cells.len()
+                && row.cells.iter().zip(&first.cells).all(|(cell, reference)| {
+                    cell.grid_span == 1
+                        && cell.preferred_width_twips.is_some()
+                        && cell.preferred_width_twips == reference.preferred_width_twips
+                })
+        });
+        if consistent {
+            self.grid_widths = first
+                .cells
+                .iter()
+                .filter_map(|cell| cell.preferred_width_twips)
+                .collect();
+        }
+    }
+
     fn contained_y_offset(&self) -> f32 {
         self.position.map_or(0.0, |position| position.y.max(0.0))
     }
@@ -5256,6 +5291,7 @@ fn parse_source(
     for section in &mut parsed.sections {
         let spec = &mut section.spec;
         spec.mirror_margins = settings.mirror_margins;
+        spec.align_table_cell_text_to_margin = settings.align_table_cell_text_to_margin;
         let top = settings.gutter_at_top && !settings.mirror_margins;
         let capacity = if top {
             spec.content_height()
@@ -7712,6 +7748,7 @@ fn parse_document_xml_with_styles(
                             depth,
                             cell: Cell {
                                 grid_span: 1,
+                                preferred_width_twips: None,
                                 margins,
                                 horizontal_merge: HorizontalMerge::None,
                                 vertical_merge: VerticalMerge::None,
@@ -7728,6 +7765,17 @@ fn parse_document_xml_with_styles(
                             row.row.cells.push(cell.cell);
                         } else {
                             row.cell = Some(cell);
+                        }
+                    }
+                    "tcW" if current_cell_mut(&mut table).is_some_and(|cell| depth == cell.depth + 2)
+                        && optional_attribute(&attributes, "type", part)?.as_deref().is_none_or(|t| t == "dxa") =>
+                    {
+                        match optional_twips(&attributes, "w", part) {
+                            Ok(width) => current_cell_mut(&mut table).unwrap().cell.preferred_width_twips = width.filter(|w| *w > 0),
+                            Err(_) => diagnostics.push(Diagnostic::warning(
+                                DiagnosticCode::FormatInvalid, Phase::Layout, Fidelity::Approximate,
+                                "invalid DOCX preferred cell width was ignored",
+                            ).in_part(part)),
                         }
                     }
                     "gridSpan" if current_cell_mut(&mut table).is_some() => {
@@ -10287,7 +10335,7 @@ fn parse_document_xml_with_styles(
                     }
                     "tbl" => {
                         if table.last().is_some_and(|value| value.depth == depth) {
-                            let finished = table
+                            let mut finished = table
                                 .pop()
                                 .ok_or_else(|| {
                                     format_error(part, "DOCX table parser state is inconsistent")
@@ -10296,6 +10344,7 @@ fn parse_document_xml_with_styles(
                             if finished.column_count() > limits.max_document_objects {
                                 return Err(object_limit(part));
                             }
+                            finished.resolve_preferred_cell_grid();
                             if table.is_empty() {
                                 blocks.push(Block::Table(Box::new(finished)));
                             } else {
@@ -13414,6 +13463,7 @@ fn resolve_numbering(
 #[derive(Clone, Copy, Debug)]
 struct DocxSettings {
     mirror_margins: bool,
+    align_table_cell_text_to_margin: bool,
     gutter_at_top: bool,
     compress_punctuation: bool,
     display_background_shape: bool,
@@ -13426,6 +13476,7 @@ impl Default for DocxSettings {
     fn default() -> Self {
         Self {
             mirror_margins: false,
+            align_table_cell_text_to_margin: false,
             gutter_at_top: false,
             compress_punctuation: false,
             display_background_shape: false,
@@ -13488,6 +13539,11 @@ fn resolve_docx_settings(
                             "invalid character spacing control was ignored",
                         ).in_part(&relationship.target));
                     }
+                }
+                "compatSetting" if optional_attribute(&attributes, "name", &relationship.target)?.as_deref() == Some("compatibilityMode")
+                    && optional_attribute(&attributes, "uri", &relationship.target)?.as_deref() == Some("http://schemas.microsoft.com/office/word") => {
+                    let mode = optional_attribute(&attributes, "val", &relationship.target)?;
+                    settings.align_table_cell_text_to_margin = mode.and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| v <= 14);
                 }
                 "mirrorMargins" => settings.mirror_margins = on_off_attribute(&attributes, "val", &relationship.target)?.unwrap_or(true),
                 "gutterAtTop" => settings.gutter_at_top = on_off_attribute(&attributes, "val", &relationship.target)?.unwrap_or(true),
@@ -25477,13 +25533,21 @@ impl Layout<'_> {
         );
         if position.is_none() {
             if table.align == TextAlign::Start {
-                if let Some(border) = table
+                let cell_inset = if self.page.align_table_cell_text_to_margin {
+                    table
+                        .rows
+                        .first()
+                        .and_then(|row| row.cells.first())
+                        .map_or(0.0, |cell| cell.margins.left)
+                } else {
+                    0.0
+                };
+                let border_inset = table
                     .borders
                     .left
                     .filter(|b| b.pattern == DocxBorderPattern::SmallGapDash)
-                {
-                    table_x -= border.width / 2.0;
-                }
+                    .map_or(0.0, |border| border.width / 2.0);
+                table_x -= cell_inset.max(border_inset);
             }
             if let Some(border) = table
                 .borders
@@ -33209,6 +33273,42 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn reconciles_auto_width_table_grids_only_with_consistent_absolute_cell_widths() {
+        for (layout, grid, second_row_width, second_type, expected) in [
+            ("fixed", [2000, 2000], 3000, "dxa", [1000, 3000]),
+            ("autofit", [2000, 2000], 3000, "dxa", [1000, 3000]),
+            ("autofit", [1900, 2100], 3000, "dxa", [1900, 2100]),
+            ("fixed", [2000, 2000], 2900, "dxa", [2000, 2000]),
+            ("fixed", [2000, 2000], 3000, "pct", [2000, 2000]),
+        ] {
+            let row = |width, kind| {
+                format!(
+                    r#"<w:tr>
+                <w:tc><w:tcPr><w:tcW w:w="1000" w:type="dxa"/></w:tcPr><w:p/></w:tc>
+                <w:tc><w:tcPr><w:tcW w:w="{width}" w:type="{kind}"/></w:tcPr><w:p/></w:tc>
+            </w:tr>"#
+                )
+            };
+            let xml = format!(
+                r#"<w:document xmlns:w="w"><w:body><w:tbl>
+                <w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblLayout w:type="{layout}"/></w:tblPr>
+                <w:tblGrid><w:gridCol w:w="{}"/><w:gridCol w:w="{}"/></w:tblGrid>{}{}
+            </w:tbl></w:body></w:document>"#,
+                grid[0],
+                grid[1],
+                row(3000, "dxa"),
+                row(second_row_width, second_type)
+            );
+            let parsed =
+                parse_document_xml(xml.as_bytes(), Limits::default(), PART, vec![]).unwrap();
+            let Block::Table(table) = &parsed.blocks[0] else {
+                panic!("expected table")
+            };
+            assert_eq!(table.grid_widths, expected);
+        }
     }
 
     #[test]

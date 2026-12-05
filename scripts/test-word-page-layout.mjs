@@ -406,3 +406,52 @@ for (const browserType of [chromium, webkit]) {
       assert.deepEqual(errors, []);
     });
 }
+
+for (const browserType of [chromium, webkit]) {
+  test(`${browserType.name()} matches Word's table edges in the supplied TSP checklist`,
+    { skip: !process.env.TSP_CHECKLIST_DOCX }, async t => {
+      const bytes = await readFile(process.env.TSP_CHECKLIST_DOCX);
+      assert.equal(createHash("sha256").update(bytes).digest("hex"),
+        "6a4b6e9ba7a01d240ff90a4c242332450515600bae7ec9d3fe8ba7ac86aba13f");
+      const browser = await browserType.launch();
+      t.after(() => browser.close());
+      const page = await browser.newPage();
+      const errors = [];
+      page.on("pageerror", error => errors.push(error.message));
+      page.on("console", message => { if (message.type() === "error") errors.push(message.text()); });
+      await page.route("**/tests/fixtures/tsp-checklist.docx", route => route.fulfill({ body: bytes }));
+      await page.goto(new URL("examples/viewer.html?fixture=tsp-checklist.docx", url).href);
+      await page.waitForFunction(() => document.documentElement.dataset.ready === "true");
+      const cells = await page.evaluate(async () => {
+        const { createOfficeEngine } = await import("/dist/engine.js");
+        const engine = await createOfficeEngine();
+        try {
+          const doc = await engine.open(new Uint8Array(await (await fetch("/tests/fixtures/tsp-checklist.docx")).arrayBuffer()));
+          try {
+            const cells = [];
+            for (const unit of doc.info.units) {
+              for (const { id, bounds } of await doc.listObjects({ unitIndex: unit.index, types: ["cell"] })) {
+                const match = /^docx:table:(\d+)(?::fragment:\d+)?:row:(\d+):column:(\d+):fragment:\d+$/.exec(id);
+                if (match) cells.push({ table: +match[1], row: +match[2], col: +match[3], x: bounds.x, right: bounds.x + bounds.width });
+              }
+            }
+            return cells;
+          } finally { doc.close(); }
+        } finally { engine.close(); }
+      });
+      // Vertical borders measured in Word's native 96 dpi export.
+      const checklist = [68, 106, 472, 635, 695, 805, 1054];
+      const edges = [[60, 174, 552, 665, 1047], ...Array(8).fill(checklist),
+        [70, 266, 463, 660, 856, 1052], [60, 389, 718, 1047]];
+      const rowCounts = [3, 7, 5, 9, 8, 5, 4, 3, 3, 2, 1];
+      for (const [table, expected] of edges.entries()) {
+        const actual = cells.filter(cell => cell.table === table);
+        assert.equal(new Set(actual.map(cell => `${cell.row}:${cell.col}`)).size, rowCounts[table] * (expected.length - 1));
+        for (const { row, col, x, right } of actual) {
+          assert.ok(Math.abs(x - expected[col]) < 1.5 && Math.abs(right - expected[col + 1]) < 1.5,
+            `Table ${table + 1}, row ${row + 1}, column ${col + 1}: ${x}–${right}, expected ${expected[col]}–${expected[col + 1]}`);
+        }
+      }
+      assert.deepEqual(errors, []);
+    });
+}
