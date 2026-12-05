@@ -9159,16 +9159,30 @@ fn keynote_preview_document(
             let mut archives = parse_iwa_archives(package, &part, &bytes, limits)?;
             archives.extend_from_slice(&object_archives);
             let note = super::optional_speaker_notes(
-                keynote_speaker_notes(&archives, slide_identifier, &part, limits), &mut diagnostics)?;
+                keynote_speaker_notes(&archives, slide_identifier, &part, limits),
+                &mut diagnostics,
+            )?;
             if let Some(text) = note {
-                note_text_bytes = note_text_bytes.checked_add(text.len())
+                note_text_bytes = note_text_bytes
+                    .checked_add(text.len())
                     .filter(|size| *size <= limits.max_total_uncompressed_bytes)
-                    .ok_or_else(|| Diagnostic::fatal(DiagnosticCode::ObjectLimit, Phase::Parse, None,
-                        "Keynote notes text exceeds materialization limit").in_part(&part))?;
+                    .ok_or_else(|| {
+                        Diagnostic::fatal(
+                            DiagnosticCode::ObjectLimit,
+                            Phase::Parse,
+                            None,
+                            "Keynote notes text exceeds materialization limit",
+                        )
+                        .in_part(&part)
+                    })?;
                 units[index].slide = Some(crate::model::SlideMetadata {
-                    source_id: Some(slide_identifier.to_string()), source_part: Some(part.clone()),
-                    speaker_notes: Some(text), speaker_notes_part: Some(part.clone()),
-                    speaker_note_paragraphs: Vec::new(), number: unit_index + 1, hidden: false,
+                    source_id: Some(slide_identifier.to_string()),
+                    source_part: Some(part.clone()),
+                    speaker_notes: Some(text),
+                    speaker_notes_part: Some(part.clone()),
+                    speaker_note_paragraphs: Vec::new(),
+                    number: unit_index + 1,
+                    hidden: false,
                 });
             }
             let before = objects.len();
@@ -9325,14 +9339,29 @@ fn keynote_preview_document(
     Ok(Some(document))
 }
 
-fn keynote_speaker_notes(archives: &[IwaArchive], identifier: u64, part: &str, limits: Limits)
-    -> Result<Option<String>, Diagnostic> {
+fn keynote_speaker_notes(
+    archives: &[IwaArchive],
+    identifier: u64,
+    part: &str,
+    limits: Limits,
+) -> Result<Option<String>, Diagnostic> {
     // KN.SlideArchive.note -> KN.NoteArchive.containedStorage -> TSWP.StorageArchive.
-    let Some(slide) = archive_message(archives, identifier, KEYNOTE_SLIDE_TYPE, part)? else { return Ok(None); };
-    let Some(note_id) = keynote_reference_field(&slide.payload, 27, part)? else { return Ok(None); };
-    let Some(note) = archive_message(archives, note_id, 15, part)? else { return Ok(None); };
-    let Some(storage_id) = keynote_reference_field(&note.payload, 1, part)? else { return Ok(None); };
-    let Some(storage) = archive_message(archives, storage_id, IWORK_TEXT_STORAGE_TYPE, part)? else { return Ok(None); };
+    let Some(slide) = archive_message(archives, identifier, KEYNOTE_SLIDE_TYPE, part)? else {
+        return Ok(None);
+    };
+    let Some(note_id) = keynote_reference_field(&slide.payload, 27, part)? else {
+        return Ok(None);
+    };
+    let Some(note) = archive_message(archives, note_id, 15, part)? else {
+        return Ok(None);
+    };
+    let Some(storage_id) = keynote_reference_field(&note.payload, 1, part)? else {
+        return Ok(None);
+    };
+    let Some(storage) = archive_message(archives, storage_id, IWORK_TEXT_STORAGE_TYPE, part)?
+    else {
+        return Ok(None);
+    };
     let text = normalize_keynote_text(&keynote_storage_text(&storage.payload, part, limits)?.text);
     Ok((!text.trim().is_empty()).then_some(text))
 }
@@ -20370,10 +20399,18 @@ mod tests {
         let document = detect_and_parse(bytes, Limits::default()).unwrap().unwrap();
         assert_eq!(document.units.len(), 3);
         for (index, expected) in ["vehicle", "cost", "BTCS"].iter().enumerate() {
-            let notes = document.units[index].slide.as_ref()
-                .and_then(|slide| slide.speaker_notes.as_deref()).unwrap_or("");
+            let notes = document.units[index]
+                .slide
+                .as_ref()
+                .and_then(|slide| slide.speaker_notes.as_deref())
+                .unwrap_or("");
             assert!(notes.contains(expected), "slide {index}: {notes:?}");
-            assert!(!document.objects.iter().any(|object| object.text.as_deref() == Some(notes)));
+            assert!(
+                !document
+                    .objects
+                    .iter()
+                    .any(|object| object.text.as_deref() == Some(notes))
+            );
         }
     }
 

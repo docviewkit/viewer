@@ -2931,13 +2931,33 @@ fn parse_content(
 }
 
 // Expanded ODF whitespace shares one budget across all slides, not one budget per note.
-fn reserve_note_text(text: &mut String, extra: usize, total: &mut usize, limits: crate::limits::Limits)
-    -> Result<(), Diagnostic> {
-    *total = total.checked_add(extra).filter(|count| *count <= limits.max_xml_bytes)
-        .ok_or_else(|| Diagnostic::fatal(DiagnosticCode::ObjectLimit, Phase::Parse, None,
-            "ODP notes text exceeds limit").in_part(CONTENT_PART))?;
-    text.try_reserve(extra).map_err(|_| Diagnostic::fatal(DiagnosticCode::AllocationFailed,
-        Phase::Parse, None, "unable to allocate ODP notes text").in_part(CONTENT_PART))
+fn reserve_note_text(
+    text: &mut String,
+    extra: usize,
+    total: &mut usize,
+    limits: crate::limits::Limits,
+) -> Result<(), Diagnostic> {
+    *total = total
+        .checked_add(extra)
+        .filter(|count| *count <= limits.max_xml_bytes)
+        .ok_or_else(|| {
+            Diagnostic::fatal(
+                DiagnosticCode::ObjectLimit,
+                Phase::Parse,
+                None,
+                "ODP notes text exceeds limit",
+            )
+            .in_part(CONTENT_PART)
+        })?;
+    text.try_reserve(extra).map_err(|_| {
+        Diagnostic::fatal(
+            DiagnosticCode::AllocationFailed,
+            Phase::Parse,
+            None,
+            "unable to allocate ODP notes text",
+        )
+        .in_part(CONTENT_PART)
+    })
 }
 
 fn parse_content_with_font_metrics(
@@ -11324,11 +11344,18 @@ mod tests {
     fn notes_text_budget_is_document_wide() {
         let mut text = String::new();
         let mut total = 0;
-        let limits = Limits { max_xml_bytes: 8, ..Limits::default() };
+        let limits = Limits {
+            max_xml_bytes: 8,
+            ..Limits::default()
+        };
         super::reserve_note_text(&mut text, 5, &mut total, limits).unwrap();
         text.clear();
-        assert_eq!(super::reserve_note_text(&mut text, 4, &mut total, limits).unwrap_err().code,
-            DiagnosticCode::ObjectLimit);
+        assert_eq!(
+            super::reserve_note_text(&mut text, 4, &mut total, limits)
+                .unwrap_err()
+                .code,
+            DiagnosticCode::ObjectLimit
+        );
     }
 
     #[test]
@@ -11337,7 +11364,16 @@ mod tests {
         let document = parse_flat(bytes, Limits::default(), &FontMetricTable::default()).unwrap();
         assert_eq!(document.units.len(), 3);
         for (index, expected) in ["vehicle", "cost", "BTCS"].iter().enumerate() {
-            assert!(document.units[index].slide.as_ref().unwrap().speaker_notes.as_ref().unwrap().contains(expected));
+            assert!(
+                document.units[index]
+                    .slide
+                    .as_ref()
+                    .unwrap()
+                    .speaker_notes
+                    .as_ref()
+                    .unwrap()
+                    .contains(expected)
+            );
         }
     }
 
@@ -11347,10 +11383,18 @@ mod tests {
         let document = parse(&Package::open(bytes, Limits::default()).unwrap()).unwrap();
         assert_eq!(document.units.len(), 3);
         for (index, expected) in ["vehicle", "cost", "BTCS"].iter().enumerate() {
-            let notes = document.units[index].slide.as_ref()
-                .and_then(|slide| slide.speaker_notes.as_deref()).unwrap_or("");
+            let notes = document.units[index]
+                .slide
+                .as_ref()
+                .and_then(|slide| slide.speaker_notes.as_deref())
+                .unwrap_or("");
             assert!(notes.contains(expected), "slide {index}: {notes:?}");
-            assert!(!document.objects.iter().any(|object| object.text.as_deref() == Some(notes)));
+            assert!(
+                !document
+                    .objects
+                    .iter()
+                    .any(|object| object.text.as_deref() == Some(notes))
+            );
         }
     }
 
@@ -13224,7 +13268,15 @@ mod tests {
         </office:document-content>"#;
         let parsed = parse_content_fixture(&[(CONTENT_PART, content)]).expect("valid slide notes");
 
-        assert_eq!(parsed.units[0].slide.as_ref().unwrap().speaker_notes.as_deref(), Some("Speaker notes must not render"));
+        assert_eq!(
+            parsed.units[0]
+                .slide
+                .as_ref()
+                .unwrap()
+                .speaker_notes
+                .as_deref(),
+            Some("Speaker notes must not render")
+        );
         assert_eq!(parsed.objects.len(), 1);
         assert_eq!(
             parsed.objects[0].text.as_deref(),

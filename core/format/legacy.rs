@@ -12369,8 +12369,16 @@ fn parse_ppt(
                 "live PowerPoint slide persist object is not a SlideContainer",
             ));
         }
-        state.slides[slide_index].speaker_notes = super::optional_speaker_notes(ppt_slide_notes(
-            &stream, slide, &note_persist_ids, &live_directory, &mut state), diagnostics)?;
+        state.slides[slide_index].speaker_notes = super::optional_speaker_notes(
+            ppt_slide_notes(
+                &stream,
+                slide,
+                &note_persist_ids,
+                &live_directory,
+                &mut state,
+            ),
+            diagnostics,
+        )?;
         let inheritance = ppt_slide_inheritance(&stream, slide, state.limits)?;
         let slide_color_scheme = parse_ppt_color_scheme(&stream, slide, state.limits)?;
         let mut effective_color_scheme = slide_color_scheme;
@@ -13164,7 +13172,13 @@ fn parse_live_document(
                 )?;
             }
             RT_SLIDE_LIST_WITH_TEXT if record.instance() == 2 && record.version() == 0x000f => {
-                parse_live_master_list(bytes, record, live_directory, &mut note_persist_ids, state)?;
+                parse_live_master_list(
+                    bytes,
+                    record,
+                    live_directory,
+                    &mut note_persist_ids,
+                    state,
+                )?;
             }
             RT_SOUND_COLLECTION if record.version() == 0x000f => {
                 parse_ppt_sound_collection(bytes, record, state)?;
@@ -19212,8 +19226,11 @@ fn consume_ppt_record(record_count: &mut usize, limits: Limits) -> Result<(), Di
 
 // Resolve only the live notes object named by SlideAtom; never scan obsolete edits.
 fn ppt_slide_notes(
-    bytes: &[u8], slide: PptRecord, notes: &HashMap<u32, u32>,
-    directory: &LivePersistDirectory, state: &mut PptParseState,
+    bytes: &[u8],
+    slide: PptRecord,
+    notes: &HashMap<u32, u32>,
+    directory: &LivePersistDirectory,
+    state: &mut PptParseState,
 ) -> Result<Option<String>, Diagnostic> {
     let mut cursor = slide.body_start;
     let mut note_id = 0;
@@ -19225,18 +19242,37 @@ fn ppt_slide_notes(
         }
         cursor = record.body_end;
     }
-    let Some(offset) = notes.get(&note_id).and_then(|id| directory.offsets.get(id)) else { return Ok(None); };
+    let Some(offset) = notes.get(&note_id).and_then(|id| directory.offsets.get(id)) else {
+        return Ok(None);
+    };
     let record = ppt_record_at(bytes, *offset as usize, bytes.len(), state.limits)?;
-    if record.record_type != 0x03f0 || record.version() != 15 { return Ok(None); }
+    if record.record_type != 0x03f0 || record.version() != 15 {
+        return Ok(None);
+    }
     let mut text = String::new();
-    ppt_note_text(bytes, record.body_start, record.body_end, 0, state, &mut text)?;
+    ppt_note_text(
+        bytes,
+        record.body_start,
+        record.body_end,
+        0,
+        state,
+        &mut text,
+    )?;
     let text = text.trim().to_owned();
     Ok((!text.is_empty()).then_some(text))
 }
 
-fn ppt_note_text(bytes: &[u8], start: usize, end: usize, depth: usize,
-    state: &mut PptParseState, text: &mut String) -> Result<(), Diagnostic> {
-    if depth > state.limits.max_xml_depth { return Err(limit_error("PowerPoint notes nesting exceeds limit")); }
+fn ppt_note_text(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    depth: usize,
+    state: &mut PptParseState,
+    text: &mut String,
+) -> Result<(), Diagnostic> {
+    if depth > state.limits.max_xml_depth {
+        return Err(limit_error("PowerPoint notes nesting exceeds limit"));
+    }
     let mut cursor = start;
     let mut body = false;
     while cursor < end {
@@ -19247,13 +19283,27 @@ fn ppt_note_text(bytes: &[u8], start: usize, end: usize, depth: usize,
             body = read_u32(bytes, record.body_start, PPT_STREAM)? == 2;
         } else if body && matches!(record.record_type, RT_TEXT_CHARS_ATOM | RT_TEXT_BYTES_ATOM) {
             let value = normalize_ppt_text(decode_ppt_text_record(bytes, record)?);
-            state.materialized_text_bytes = state.materialized_text_bytes.checked_add(value.len() + 1)
+            state.materialized_text_bytes = state
+                .materialized_text_bytes
+                .checked_add(value.len() + 1)
                 .filter(|size| *size <= state.limits.max_total_uncompressed_bytes)
-                .ok_or_else(|| limit_error("PowerPoint notes text exceeds materialization limit"))?;
-            if !text.is_empty() { text.push('\n'); }
+                .ok_or_else(|| {
+                    limit_error("PowerPoint notes text exceeds materialization limit")
+                })?;
+            if !text.is_empty() {
+                text.push('\n');
+            }
             text.push_str(&value);
-        } else if ppt_record_is_container(record) || record.record_type == OFFICE_ART_CLIENT_TEXTBOX {
-            ppt_note_text(bytes, record.body_start, record.body_end, depth + 1, state, text)?;
+        } else if ppt_record_is_container(record) || record.record_type == OFFICE_ART_CLIENT_TEXTBOX
+        {
+            ppt_note_text(
+                bytes,
+                record.body_start,
+                record.body_end,
+                depth + 1,
+                state,
+                text,
+            )?;
         }
         cursor = record.body_end;
     }
@@ -19308,10 +19358,13 @@ fn materialize_ppt(
             tab_color: None,
             sheet: None,
             slide: Some(crate::model::SlideMetadata {
-                source_id: None, source_part: Some(PPT_STREAM.to_owned()),
+                source_id: None,
+                source_part: Some(PPT_STREAM.to_owned()),
                 speaker_notes: slide.speaker_notes.clone(),
                 speaker_notes_part: slide.speaker_notes.as_ref().map(|_| PPT_STREAM.to_owned()),
-                speaker_note_paragraphs: Vec::new(), number: unit_index + 1, hidden: false,
+                speaker_note_paragraphs: Vec::new(),
+                number: unit_index + 1,
+                hidden: false,
             }),
         })?;
         // Repaint the resolved slide background in slide coordinates, clipped to each
@@ -20046,10 +20099,18 @@ mod tests {
         let document = detect_and_parse(bytes, Limits::default()).unwrap().unwrap();
         assert_eq!(document.units.len(), 3);
         for (index, expected) in ["vehicle", "cost", "BTCS"].iter().enumerate() {
-            let notes = document.units[index].slide.as_ref()
-                .and_then(|slide| slide.speaker_notes.as_deref()).unwrap_or("");
+            let notes = document.units[index]
+                .slide
+                .as_ref()
+                .and_then(|slide| slide.speaker_notes.as_deref())
+                .unwrap_or("");
             assert!(notes.contains(expected), "slide {index}: {notes:?}");
-            assert!(!document.objects.iter().any(|object| object.text.as_deref() == Some(notes)));
+            assert!(
+                !document
+                    .objects
+                    .iter()
+                    .any(|object| object.text.as_deref() == Some(notes))
+            );
         }
     }
 
@@ -25040,7 +25101,7 @@ mod tests {
                 },
             )]),
             outline_budget_released: false,
-                    speaker_notes: None,
+            speaker_notes: None,
         };
         let mut layout = Some(TextLayout::default());
 
@@ -25430,7 +25491,7 @@ mod tests {
             drawings: vec![drawing(true), drawing(false)],
             placeholder_layouts: HashMap::new(),
             outline_budget_released: false,
-                    speaker_notes: None,
+            speaker_notes: None,
         };
 
         retain_ppt_inherited_master_content(
@@ -25960,7 +26021,7 @@ mod tests {
                 drawings: Vec::new(),
                 placeholder_layouts: HashMap::new(),
                 outline_budget_released: false,
-                    speaker_notes: None,
+                speaker_notes: None,
             }],
             slide_width: PPT_DEFAULT_WIDTH,
             slide_height: PPT_DEFAULT_HEIGHT,

@@ -249,12 +249,17 @@ for (const browserType of [chromium, webkit]) {
     await page.waitForFunction(() => document.documentElement.dataset.ready === "true");
     const viewer = page.locator("#viewer");
     await viewer.locator('[data-interaction-mode="text"]').click();
-    const sheet = viewer.locator(".stage, .continuous-page[data-unit-index='0']").filter({ has: page.locator(".text-layer-fragment:visible") }).first();
-    await sheet.waitFor();
-    const lines = await sheet.locator(".text-layer-fragment:visible").evaluateAll(elements => elements.map(el => {
-      const { top, bottom, left } = el.getBoundingClientRect();
-      return { text: el.textContent.trim(), top, bottom, left };
-    }));
+    const snapshot = await page.waitForFunction(() => {
+      const sheets = document.querySelector("#viewer").shadowRoot.querySelectorAll('.stage, .continuous-page[data-unit-index="0"]');
+      for (const sheet of sheets) {
+        const rows = Array.from(sheet.querySelectorAll(".text-layer-fragment"), el => {
+          const { top, bottom, left } = el.getBoundingClientRect();
+          return { text: el.textContent.trim(), top, bottom, left };
+        }).filter(row => row.bottom > row.top);
+        if (rows.some(row => row.text === "API")) return rows;
+      }
+    });
+    const lines = await snapshot.jsonValue();
     const find = text => {
       const fragment = lines.find(f => f.text === text);
       assert.ok(fragment, `Missing text fragment "${text}"`);

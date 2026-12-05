@@ -133,9 +133,10 @@ for (const build of builds) {
   );
   if (wasmOpt.status !== 0) process.exit(wasmOpt.status ?? 1);
   if (build.features === undefined) {
-    // A second size-focused pass removes duplicated core code after -O3.
+    // Put frequently referenced functions and locals at the shortest Wasm indices.
     const sizeOpt = spawnSync(wasmOptCommand, [
       "-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int",
+      "--reorder-functions", "--reorder-locals",
       output, "-o", output,
     ], { cwd: root, stdio: "inherit" });
     if (sizeOpt.status !== 0) process.exit(sizeOpt.status ?? 1);
