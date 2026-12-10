@@ -939,55 +939,28 @@ fn push_section(sections: &mut Vec<SectionState>, mut section: SectionState) {
 fn format_page_number(value: u32, format: PageNumberFormat) -> String {
     match format {
         PageNumberFormat::Decimal => value.to_string(),
-        PageNumberFormat::LowerRoman | PageNumberFormat::UpperRoman if value > 0 => {
-            let mut remaining = value;
-            let mut result = String::new();
-            for (number, symbol) in [
-                (1000, "M"),
-                (900, "CM"),
-                (500, "D"),
-                (400, "CD"),
-                (100, "C"),
-                (90, "XC"),
-                (50, "L"),
-                (40, "XL"),
-                (10, "X"),
-                (9, "IX"),
-                (5, "V"),
-                (4, "IV"),
-                (1, "I"),
-            ] {
-                while remaining >= number {
-                    result.push_str(symbol);
-                    remaining -= number;
+        PageNumberFormat::LowerRoman | PageNumberFormat::UpperRoman => {
+            let upper = format == PageNumberFormat::UpperRoman;
+            // Word section labels also allow repeated thousands above the classic
+            // Roman range. List numbering uses a decimal fallback for that domain.
+            if value > 3999 {
+                let mut label = (if upper { "M" } else { "m" }).repeat((value / 1000) as usize);
+                if value % 1000 != 0 {
+                    label.push_str(&super::roman_number(value % 1000, upper));
                 }
+                label
+            } else {
+                super::roman_number(value, upper)
             }
-            if format == PageNumberFormat::LowerRoman {
-                result.make_ascii_lowercase();
-            }
-            result
         }
-        PageNumberFormat::LowerLetter | PageNumberFormat::UpperLetter if value > 0 => {
-            let mut remaining = value;
-            let mut result = Vec::new();
-            while remaining > 0 {
-                remaining -= 1;
-                result.push((b'A' + (remaining % 26) as u8) as char);
-                remaining /= 26;
-            }
-            result.reverse();
-            let mut result = result.into_iter().collect::<String>();
-            if format == PageNumberFormat::LowerLetter {
-                result.make_ascii_lowercase();
-            }
-            result
+        PageNumberFormat::LowerLetter | PageNumberFormat::UpperLetter => {
+            super::alphabetic_number(value, format == PageNumberFormat::UpperLetter)
         }
         PageNumberFormat::ThaiNumbers => value
             .to_string()
             .bytes()
             .map(|digit| char::from_u32('๐' as u32 + u32::from(digit - b'0')).unwrap())
             .collect(),
-        _ => value.to_string(),
     }
 }
 
@@ -2102,20 +2075,70 @@ struct InstructionRun {
     baseline_shift: f32,
 }
 
+// XML 1.0 excludes these control characters. Their tags preserve each field's
+// numeric switch until pagination supplies the section number and total count.
+const WORD_NUMBER_SLOTS: [(&str, DynamicFieldKind, &str, PageNumberFormat); 6] = [
+    (
+        "\x01",
+        DynamicFieldKind::Page,
+        "ROMAN",
+        PageNumberFormat::UpperRoman,
+    ),
+    (
+        "\x02",
+        DynamicFieldKind::Page,
+        "roman",
+        PageNumberFormat::LowerRoman,
+    ),
+    (
+        "\x03",
+        DynamicFieldKind::PageCount,
+        "ROMAN",
+        PageNumberFormat::UpperRoman,
+    ),
+    (
+        "\x04",
+        DynamicFieldKind::PageCount,
+        "roman",
+        PageNumberFormat::LowerRoman,
+    ),
+    (
+        "\x05",
+        DynamicFieldKind::Page,
+        "Arabic",
+        PageNumberFormat::Decimal,
+    ),
+    (
+        "\x06",
+        DynamicFieldKind::PageCount,
+        "Arabic",
+        PageNumberFormat::Decimal,
+    ),
+];
+
 impl WordFieldState {
-    fn uses_default_page_format(&self) -> bool {
+    fn page_slot(&self, kind: DynamicFieldKind) -> Option<&'static str> {
+        let mut slot = if kind == DynamicFieldKind::Page {
+            PAGE_NUMBER_SLOT
+        } else {
+            PAGE_COUNT_SLOT
+        };
         let mut switches = self.instruction.split_whitespace().skip(1);
         while let Some(switch) = switches.next() {
-            if switch != "\\*"
-                || !switches.next().is_some_and(|value| {
-                    value.eq_ignore_ascii_case("MERGEFORMAT")
-                        || value.eq_ignore_ascii_case("CHARFORMAT")
-                })
-            {
-                return false;
+            if switch != "\\*" {
+                return None;
             }
+            let value = switches.next()?;
+            if value.eq_ignore_ascii_case("MERGEFORMAT") || value.eq_ignore_ascii_case("CHARFORMAT")
+            {
+                continue;
+            }
+            slot = WORD_NUMBER_SLOTS
+                .iter()
+                .find(|(_, field, word, _)| *field == kind && *word == value)?
+                .0;
         }
-        true
+        Some(slot)
     }
 
     fn append_instruction(&mut self, text: &str, style: Option<&TextStyle>) {
@@ -4052,6 +4075,8 @@ enum DrawingVerticalReference {
     Default,
     Line,
     Page,
+    Margin,
+    TopMargin,
     BottomMargin,
 }
 
@@ -4059,7 +4084,8 @@ impl DrawingVerticalReference {
     fn resolve(self, page: PageSpec, default_origin: f32, offset: f32) -> f32 {
         match self {
             Self::Default | Self::Line => default_origin + offset,
-            Self::Page => offset,
+            Self::Page | Self::TopMargin => offset,
+            Self::Margin => page.margin_top + offset,
             Self::BottomMargin => page.height - page.margin_bottom + offset,
         }
     }
@@ -4217,19 +4243,6 @@ impl Drawing {
         }
     }
 
-    fn page_aligned_y(&self, page: PageSpec, height: f32) -> Option<f32> {
-        match self.vertical_anchor? {
-            TextVerticalAlign::Center => Some((page.height - height) / 2.0),
-            TextVerticalAlign::Top if self.y_relative_from == DrawingVerticalReference::Page => {
-                Some(0.0)
-            }
-            TextVerticalAlign::Bottom if self.y_relative_from == DrawingVerticalReference::Page => {
-                Some(page.height - height)
-            }
-            _ => None,
-        }
-    }
-
     fn anchored_x(&self, page: PageSpec, width: f32) -> f32 {
         if self.horizontal_centered || self.vml_center_horizontal {
             (page.width - width) / 2.0
@@ -4241,15 +4254,47 @@ impl Drawing {
         }
     }
 
-    fn anchored_y(&self, page: PageSpec, origin: f32, height: f32) -> f32 {
-        self.page_aligned_y(page, height).unwrap_or_else(|| {
-            let offset = self
+    fn anchored_y(
+        &self,
+        page: PageSpec,
+        origin: f32,
+        height: f32,
+        paragraph: &Paragraph,
+        width: f32,
+        metrics: &FontMetricTable,
+    ) -> f32 {
+        let reference = self.y_relative_from;
+        let mut top = reference.resolve(page, origin, 0.0);
+        let line_height = paragraph.effective_line_height(metrics);
+        let region = match reference {
+            DrawingVerticalReference::Page => page.height,
+            DrawingVerticalReference::Margin => page.content_height(),
+            DrawingVerticalReference::TopMargin => page.margin_top,
+            DrawingVerticalReference::BottomMargin => page.margin_bottom,
+            DrawingVerticalReference::Line => {
+                let ranges = paragraph_line_ranges(paragraph, width, metrics);
+                let line = ranges
+                    .iter()
+                    .position(|(_, end)| self.source_position < *end)
+                    .unwrap_or(ranges.len().saturating_sub(1));
+                top += line as f32 * line_height;
+                line_height
+            }
+            DrawingVerticalReference::Default if self.vertical_anchor.is_some() => {
+                measure_paragraph_lines(paragraph, width, metrics) as f32 * line_height
+            }
+            DrawingVerticalReference::Default => 0.0,
+        };
+        top + match self.vertical_anchor {
+            Some(TextVerticalAlign::Center) => (region - height) / 2.0,
+            Some(TextVerticalAlign::Bottom) => region - height,
+            Some(TextVerticalAlign::Top) => 0.0,
+            None => self
                 .y_fraction
                 .map(|fraction| page.height * fraction)
                 .or(self.y)
-                .unwrap_or(0.0);
-            self.y_relative_from.resolve(page, origin, offset)
-        })
+                .unwrap_or(0.0),
+        }
     }
 
     fn layout_width(&self, available_width: f32) -> f32 {
@@ -5789,6 +5834,8 @@ fn apply_vml_image_style(drawing: &mut Drawing, style: &str, part: &str) -> Resu
             "mso-position-vertical-relative" => {
                 drawing.y_relative_from = if value.eq_ignore_ascii_case("page") {
                     DrawingVerticalReference::Page
+                } else if value.eq_ignore_ascii_case("margin") {
+                    DrawingVerticalReference::Margin
                 } else {
                     DrawingVerticalReference::Default
                 };
@@ -9550,11 +9597,7 @@ fn parse_document_xml_with_styles(
                         }
                         drawing.drawing.text_box_wrap = super::drawingml::drawingml_text_wrap(&attributes, part)?;
                         drawing.drawing.text_box_vertical_align =
-                            match optional_attribute(&attributes, "anchor", part)?.as_deref() {
-                                Some("ctr") => TextVerticalAlign::Center,
-                                Some("b") => TextVerticalAlign::Bottom,
-                                _ => TextVerticalAlign::Top,
-                            };
+                            optional_attribute(&attributes, "anchor", part)?.as_deref().map_or(TextVerticalAlign::Top, super::drawingml::drawingml_vertical_align);
                     }
                     "positionH" | "positionV"
                         if paragraph
@@ -9580,6 +9623,8 @@ fn parse_document_xml_with_styles(
                                     Some("page") => DrawingVerticalReference::Page,
                                     Some("line") => DrawingVerticalReference::Line,
                                     Some("bottomMargin") => DrawingVerticalReference::BottomMargin,
+                                    Some("topMargin") => DrawingVerticalReference::TopMargin,
+                                    Some("margin") => DrawingVerticalReference::Margin,
                                     _ => DrawingVerticalReference::Default,
                                 };
                             }
@@ -12015,12 +12060,17 @@ fn finish_word_field(
         }
         // A cached complex PAGE already uses the existing section-aware story
         // evaluator. Body layouts retain its authored fallback.
+        let Some(slot) = field.page_slot(kind) else {
+            return Ok(());
+        };
+        // Word can cache formatted results from another pagination engine. Preserve
+        // that authored representation when the field has an explicit numeric switch.
+        if cached && slot != PAGE_NUMBER_SLOT && slot != PAGE_COUNT_SLOT {
+            return Ok(());
+        }
         let existing_page_cache =
-            kind == DynamicFieldKind::Page && field.simple_depth.is_none() && cached;
+            slot == PAGE_NUMBER_SLOT && field.simple_depth.is_none() && cached;
         if !existing_page_cache {
-            if !field.uses_default_page_format() {
-                return Ok(());
-            }
             let cached_style = paragraph.take_field_result(field.result_start);
             let style = cached_style
                 .as_ref()
@@ -12030,14 +12080,9 @@ fn finish_word_field(
             if style.hidden {
                 return Ok(());
             }
-            let slot = if kind == DynamicFieldKind::Page {
-                PAGE_NUMBER_SLOT
-            } else {
-                PAGE_COUNT_SLOT
-            };
             paragraph.append_segment(slot, style.clone(), part)?;
         }
-        if kind == DynamicFieldKind::Page {
+        if slot == PAGE_NUMBER_SLOT {
             paragraph.dynamic_fields.push(DynamicField {
                 kind,
                 start: field.result_start,
@@ -15894,27 +15939,41 @@ fn layout_document_with_font_metrics_at(
         layout.paragraph(cap, 0.0)?;
     }
     layout.append_referenced_stories(referenced_stories)?;
-    let page_count = layout.units.len().to_string();
-    let page_label = |text: &str, index: u32| {
+    let count = layout.units.len() as u32;
+    let replacements = |text: &str, page: u32| {
+        let mut fields = Vec::new();
         if text.contains(PAGE_NUMBER_SLOT) {
-            let (number, format) = layout.page_labels[index as usize];
-            Some(format_page_number(number, format))
-        } else {
-            text.contains(PAGE_COUNT_SLOT).then(String::new)
+            let (number, format) = layout.page_labels[page as usize];
+            fields.push((PAGE_NUMBER_SLOT, format_page_number(number, format)));
         }
+        if text.contains(PAGE_COUNT_SLOT) {
+            fields.push((PAGE_COUNT_SLOT, count.to_string()));
+        }
+        if text.bytes().any(|b| (1..=6).contains(&b)) {
+            for (slot, kind, _, format) in WORD_NUMBER_SLOTS {
+                if text.contains(slot) {
+                    let number = if kind == DynamicFieldKind::Page {
+                        layout.page_labels[page as usize].0
+                    } else {
+                        count
+                    };
+                    fields.push((slot, format_page_number(number, format)));
+                }
+            }
+        }
+        fields
     };
     for object in &mut layout.objects {
-        if let Some(number) = object
-            .text
-            .as_deref()
-            .and_then(|text| page_label(text, object.unit_index))
-        {
-            page_fields::resolve_object(object, &number, &page_count);
+        for (slot, value) in replacements(
+            object.text.as_deref().unwrap_or_default(),
+            object.unit_index,
+        ) {
+            page_fields::resolve_object_slot(object, slot, &value);
         }
     }
     for item in &mut layout.outline {
-        if let Some(number) = page_label(&item.title, item.unit_index) {
-            page_fields::resolve_text(&mut item.title, &number, &page_count);
+        for (slot, value) in replacements(&item.title, item.unit_index) {
+            page_fields::replace_slot(&mut item.title, slot, &value);
         }
     }
     resolve_page_references(&mut layout.objects, &bookmarks, &page_references);
@@ -17253,7 +17312,14 @@ impl Layout<'_> {
                         paragraph_x + drawing_x
                     },
                     y: if drawing.floating {
-                        drawing.anchored_y(self.page, paragraph_y, drawing_height)
+                        drawing.anchored_y(
+                            self.page,
+                            paragraph_y,
+                            drawing_height,
+                            paragraph,
+                            paragraph_width,
+                            self.font_metrics,
+                        )
                     } else {
                         paragraph_y + drawing.y.unwrap_or(0.0)
                     },
@@ -17909,7 +17975,14 @@ impl Layout<'_> {
                                 x + drawing_x
                             },
                             y: if drawing.floating {
-                                drawing.anchored_y(flow.page, y, drawing_height)
+                                drawing.anchored_y(
+                                    flow.page,
+                                    y,
+                                    drawing_height,
+                                    paragraph,
+                                    width,
+                                    self.font_metrics,
+                                )
                             } else {
                                 y + drawing.y.unwrap_or(0.0)
                             },
@@ -19434,32 +19507,20 @@ impl Layout<'_> {
                 } else {
                     frame.y_from(self.cursor_y)
                 }
-            } else if let Some(y) = drawing.page_aligned_y(self.page, height) {
-                y
-            } else if drawing.floating {
-                let anchor_y = if drawing.y_relative_from == DrawingVerticalReference::Line {
-                    let ranges = paragraph_line_ranges(
-                        paragraph,
-                        self.paragraph_bounds(paragraph).1,
-                        self.font_metrics,
-                    );
-                    let line = ranges
-                        .iter()
-                        .position(|(_, end)| drawing.source_position < *end)
-                        .unwrap_or(ranges.len().saturating_sub(1));
-                    self.cursor_y
-                        + paragraph.before
-                        + line as f32 * paragraph.effective_line_height(self.font_metrics)
+            } else if drawing.floating || drawing.vertical_anchor.is_some() {
+                let origin = if drawing.y_relative_from == DrawingVerticalReference::Line {
+                    self.cursor_y + paragraph.before
                 } else {
                     self.cursor_y
                 };
-                drawing
-                    .y_fraction
-                    .map(|fraction| self.page.height * fraction)
-                    .or(drawing.y)
-                    .map_or(anchor_y, |offset| {
-                        drawing.y_relative_from.resolve(self.page, anchor_y, offset)
-                    })
+                drawing.anchored_y(
+                    self.page,
+                    origin,
+                    height,
+                    paragraph,
+                    self.paragraph_bounds(paragraph).1,
+                    self.font_metrics,
+                )
             } else {
                 self.cursor_y + drawing.y.unwrap_or(0.0)
             };
@@ -22732,8 +22793,17 @@ impl Layout<'_> {
                 width,
                 height,
             };
-            if page_anchored {
-                bounds.y = drawing.anchored_y(self.page, y, height);
+            if page_anchored
+                || (story_group && drawing.floating && drawing.vertical_anchor.is_some())
+            {
+                bounds.y = drawing.anchored_y(
+                    self.page,
+                    y,
+                    height,
+                    paragraph,
+                    maximum_width,
+                    self.font_metrics,
+                );
             }
             if story_group && drawing.floating && drawing.x_relative_to_page {
                 bounds.x = drawing.anchored_x(self.page, width);
@@ -25974,7 +26044,14 @@ impl Layout<'_> {
                 } else {
                     self.column_x()
                 } + drawing.x.unwrap_or(0.0);
-                bounds.y = drawing.anchored_y(self.page, paragraph_y, height);
+                bounds.y = drawing.anchored_y(
+                    self.page,
+                    paragraph_y,
+                    height,
+                    paragraph,
+                    maximum_width,
+                    self.font_metrics,
+                );
             }
             if let Some(inline) = inline_bounds {
                 bounds.x = x + inline.x;

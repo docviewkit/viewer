@@ -3006,7 +3006,7 @@ fn parse_content_with_font_metrics(
     let mut unsupported_chart_reported = false;
     let mut unsupported_geometry_reported = false;
 
-    parse_xml(&bytes, package.limits(), |event| {
+    crate::xml::parse_namespaced_xml(&bytes, package.limits(), |event, namespaces| {
         match event {
             XmlEvent::StartElement {
                 name,
@@ -3014,26 +3014,31 @@ fn parse_content_with_font_metrics(
                 empty,
             } => {
                 let local = local_name(name);
+                const TEXT_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
+                const DRAW_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
+                const PRESENTATION_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:presentation:1.0";
+                let prefix = name.split_once(':').map_or("", |(prefix, _)| prefix);
+                let namespace = namespaces.resolve(prefix);
                 if notes_depth.is_some() {
-                    if note_excluded_depth.is_none() && local == "frame" && optional_attribute(&attributes, "class", CONTENT_PART)?
+                    if note_excluded_depth.is_none() && namespace == Some(DRAW_NS) && local == "frame" && namespaces.attribute(&attributes, PRESENTATION_NS, "class")?
                         .is_some_and(|class| class != "notes") && !empty {
                         note_excluded_depth = Some(depth);
                     }
-                    if note_excluded_depth.is_none() {
-                        if matches!(name, "text:p" | "text:h") {
+                    if note_excluded_depth.is_none() && namespace == Some(TEXT_NS) {
+                        if matches!(local, "p" | "h") {
                             if !note_text.is_empty() {
                                 reserve_note_text(&mut note_text, 1, &mut note_text_bytes, package.limits())?;
                                 note_text.push('\n');
                             }
                             if !empty { note_paragraph_depth = Some(depth); }
                         } else if note_paragraph_depth.is_some() {
-                            match name {
-                                "text:tab" | "text:line-break" => {
+                            match local {
+                                "tab" | "line-break" => {
                                     reserve_note_text(&mut note_text, 1, &mut note_text_bytes, package.limits())?;
-                                    note_text.push(if name == "text:tab" { '\t' } else { '\n' });
+                                    note_text.push(if local == "tab" { '\t' } else { '\n' });
                                 }
-                                "text:s" => {
-                                    let count = optional_attribute(&attributes, "c", CONTENT_PART)?
+                                "s" => {
+                                    let count = namespaces.attribute(&attributes, TEXT_NS, "c")?
                                         .and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
                                     reserve_note_text(&mut note_text, count, &mut note_text_bytes, package.limits())?;
                                     note_text.extend(std::iter::repeat_n(' ', count));
@@ -3047,7 +3052,7 @@ fn parse_content_with_font_metrics(
                     }
                     return Ok(());
                 }
-                if local == "notes" && page.is_some() {
+                if local == "notes" && namespace == Some(PRESENTATION_NS) && page.is_some() {
                     if !empty {
                         notes_depth = Some(depth);
                         note_text.clear();
@@ -13254,7 +13259,7 @@ mod tests {
 
     #[test]
     fn excludes_slide_notes_from_the_visual_object_tree() {
-        let content = br#"<office:document-content xmlns:office="office" xmlns:draw="draw" xmlns:presentation="presentation" xmlns:svg="svg" xmlns:text="text">
+        let content = br#"<office:document-content xmlns:office="office" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" xmlns:svg="svg" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
           <office:body><office:presentation><draw:page draw:master-page-name="Master">
             <draw:frame draw:id="visible" svg:x="1in" svg:y="1in" svg:width="3in" svg:height="1in">
               <draw:text-box><text:p>Visible slide text</text:p></draw:text-box>

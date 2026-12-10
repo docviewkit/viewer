@@ -115,14 +115,6 @@ struct IwaMessageInfo {
     data_references: Vec<u64>,
 }
 
-struct IworkPreview {
-    part: String,
-    media_type: &'static str,
-    width: f32,
-    height: f32,
-    bytes: Vec<u8>,
-}
-
 struct KeynoteShow {
     slide_nodes: Vec<u64>,
     size: Option<(f32, f32)>,
@@ -635,20 +627,12 @@ pub fn detect_and_parse_with_font_metrics(
         }
     }
 
-    let (format, kind, unit_kind) = match document_root.message_type {
+    let format = match document_root.message_type {
         NUMBERS_OR_KEYNOTE_DOCUMENT_TYPE => {
             let shared_kind = shared_document_kind(&document_root.payload)?;
             match (shared_kind, keynote_marker.is_some()) {
-                (SharedDocumentKind::Keynote, _) => (
-                    DocumentFormat::Keynote,
-                    DocumentKind::Presentation,
-                    UnitKind::Slide,
-                ),
-                (SharedDocumentKind::Numbers, false) => (
-                    DocumentFormat::Numbers,
-                    DocumentKind::Spreadsheet,
-                    UnitKind::Sheet,
-                ),
+                (SharedDocumentKind::Keynote, _) => DocumentFormat::Keynote,
+                (SharedDocumentKind::Numbers, false) => DocumentFormat::Numbers,
                 (SharedDocumentKind::Numbers, true) => {
                     return Err(format_error(
                         DOCUMENT_COMPONENT,
@@ -657,9 +641,7 @@ pub fn detect_and_parse_with_font_metrics(
                 }
             }
         }
-        PAGES_DOCUMENT_TYPE if keynote_marker.is_none() => {
-            (DocumentFormat::Pages, DocumentKind::Text, UnitKind::Page)
-        }
+        PAGES_DOCUMENT_TYPE if keynote_marker.is_none() => DocumentFormat::Pages,
         PAGES_DOCUMENT_TYPE => {
             return Err(format_error(
                 DOCUMENT_COMPONENT,
@@ -692,109 +674,25 @@ pub fn detect_and_parse_with_font_metrics(
         .in_part(marker));
     }
 
-    if format == DocumentFormat::Numbers {
-        return numbers_document(&package, &document_archives, limits).map(Some);
-    }
-
-    let preview_part = ["preview.jpg", "preview.png"]
-        .into_iter()
-        .find(|part| package.has_part(part))
-        .ok_or_else(|| {
-            Diagnostic::fatal(
-                DiagnosticCode::UnsupportedFeature,
-                Phase::Render,
-                None,
-                "IWORK_PREVIEW_MISSING: this iWork package has no supported root preview.jpg or preview.png",
-            )
-        })?;
-    let preview = package.required_part(preview_part)?;
-    let (media_type, width, height) = preview_properties(preview_part, &preview, limits)?;
-
-    let root_preview = IworkPreview {
-        part: preview_part.to_owned(),
-        media_type,
-        width,
-        height,
-        bytes: preview.into_vec(),
+    let document = match format {
+        DocumentFormat::Numbers => {
+            return numbers_document(&package, &document_archives, limits).map(Some);
+        }
+        DocumentFormat::Pages => {
+            pages_document(&package, &document_archives, limits, font_metrics)?
+        }
+        DocumentFormat::Keynote => keynote_document(&package, &document_archives, limits)?,
+        _ => unreachable!(),
     };
-    if format == DocumentFormat::Pages
-        && let Some(document) = pages_document(&package, &document_archives, limits, font_metrics)?
-    {
-        return Ok(Some(document));
-    }
-    if format == DocumentFormat::Keynote
-        && let Some(document) =
-            keynote_preview_document(&package, &document_archives, &root_preview, limits)?
-    {
-        return Ok(Some(document));
-    }
-    let source = SourceRef {
-        part: preview_part.to_owned(),
-        mapping: MappingQuality::Exact,
-        locator: SourceLocator::Iwork {
-            kind: "preview",
-            component: preview_part.to_owned(),
-        },
-    };
-    Ok(Some(Document {
-        fatal: false,
-        format: Some(format),
-        kind: Some(kind),
-        units: vec![Unit {
-            kind: unit_kind,
-            index: 0,
-            id: "iwork-preview-unit".to_owned(),
-            name: "Preview".to_owned(),
-            width,
-            height,
-            rows: 0,
-            columns: 0,
-            frozen_rows: 0,
-            frozen_columns: 0,
-            frozen_width: 0.0,
-            frozen_height: 0.0,
-            row_axis: crate::model::SheetAxis::default(),
-            column_axis: crate::model::SheetAxis::default(),
-            show_grid_lines: unit_kind == UnitKind::Sheet,
-            tab_color: None,
-            sheet: None,
-            slide: None,
-        }],
-        outline: Vec::new(),
-        objects: vec![Object {
-            numeric_id: 0,
-            parent_numeric_id: None,
-            stable_id: "iwork-preview".to_owned(),
-            parent_stable_id: None,
-            kind: ObjectKind::Image,
-            unit_index: 0,
-            bounds: Rect {
-                x: 0.0,
-                y: 0.0,
-                width,
-                height,
-            },
-            z: 0,
-            text: None,
-            source,
-            visual: Visual::Image {
-                media_type: media_type.to_owned(),
-                bytes: root_preview.bytes,
-                crop: ImageCrop::default(),
-            },
-        }],
-        embedded_fonts: Vec::new(),
-        font_alternate_names: Vec::new(),
-        diagnostics: vec![
-            Diagnostic::warning(
-                DiagnosticCode::UnsupportedFeature,
-                Phase::Render,
-                Fidelity::Approximate,
-                "IWORK_PREVIEW_ONLY: showing the embedded first-page, first-sheet, or first-slide preview; native text, additional units, search, and object inspection are unavailable",
-            )
-            .in_part(preview_part),
-        ],
-    }))
+    document.map(Some).ok_or_else(|| {
+        Diagnostic::fatal(
+            DiagnosticCode::UnsupportedFeature,
+            Phase::Render,
+            None,
+            "IWORK_NATIVE_CONTENT_MISSING: no renderable native document structure",
+        )
+        .in_part(DOCUMENT_COMPONENT)
+    })
 }
 
 fn is_iwa_component(name: &str) -> bool {
@@ -9001,10 +8899,9 @@ fn pages_push_object(
     Ok(())
 }
 
-fn keynote_preview_document(
+fn keynote_document(
     package: &Package<'_>,
     document_archives: &[IwaArchive],
-    root_preview: &IworkPreview,
     limits: Limits,
 ) -> Result<Option<Document>, Diagnostic> {
     let root = root_message(document_archives, DOCUMENT_COMPONENT)?;
@@ -9087,9 +8984,7 @@ fn keynote_preview_document(
     } else {
         1.0
     };
-    let (width, height) = show
-        .size
-        .unwrap_or((root_preview.width, root_preview.height));
+    let (width, height) = show.size.unwrap_or((1024.0, 768.0));
     let mut units = Vec::new();
     let mut objects = Vec::new();
     let mut embedded_fonts = Vec::new();
@@ -9112,7 +9007,7 @@ fn keynote_preview_document(
         .in_part(DOCUMENT_COMPONENT)
     })?;
 
-    let mut missing_previews = 0_usize;
+    let mut missing_slides = 0_usize;
     let mut diagnostics = Vec::new();
     let mut native = KeynoteNativeStats::default();
     let mut note_text_bytes = 0usize;
@@ -9203,85 +9098,15 @@ fn keynote_preview_document(
                 &mut embedded_fonts,
                 embedded_pdf_scale,
             )?;
+            native.unsupported_drawables = native.unsupported_drawables.saturating_add(unsupported);
             if objects.len() > before {
                 native.slides += 1;
-                native.unsupported_drawables =
-                    native.unsupported_drawables.saturating_add(unsupported);
-                continue;
             }
-        }
-
-        let preview = if index == 0 {
-            Some((
-                root_preview.part.clone(),
-                root_preview.media_type,
-                root_preview.bytes.clone(),
-            ))
         } else {
-            let part = slide_node.and_then(|message| {
-                message.data_references.iter().find_map(|identifier| {
-                    data_files.iter().find_map(|(current, part)| {
-                        (*current == *identifier && iwork_slide_preview_part(part))
-                            .then(|| part.clone())
-                    })
-                })
-            });
-            match part {
-                Some(part) if package.has_part(&part) => {
-                    let bytes = package.required_part(&part)?;
-                    let (media_type, _, _) = iwork_image_properties(&part, &bytes, limits)?;
-                    Some((part, media_type, bytes.into_vec()))
-                }
-                _ => None,
-            }
-        };
-
-        let Some((part, media_type, bytes)) = preview else {
-            missing_previews += 1;
-            continue;
-        };
-        objects.push(Object {
-            numeric_id: iwork_next_object_id(&objects, DOCUMENT_COMPONENT)?,
-            parent_numeric_id: None,
-            stable_id: format!("iwork-slide-preview-{slide_node_identifier}"),
-            parent_stable_id: None,
-            kind: ObjectKind::Image,
-            unit_index,
-            bounds: Rect {
-                x: 0.0,
-                y: 0.0,
-                width,
-                height,
-            },
-            z: 0,
-            text: None,
-            source: SourceRef {
-                part,
-                mapping: MappingQuality::Exact,
-                locator: SourceLocator::Iwork {
-                    kind: "slide-preview",
-                    component: format!("slide-node-{slide_node_identifier}"),
-                },
-            },
-            visual: Visual::Image {
-                media_type: media_type.to_owned(),
-                bytes,
-                crop: ImageCrop::default(),
-            },
-        });
+            missing_slides += 1;
+        }
     }
-
-    if native.slides == 0 {
-        diagnostics.push(
-            Diagnostic::warning(
-                DiagnosticCode::UnsupportedFeature,
-                Phase::Render,
-                Fidelity::Approximate,
-                "IWORK_KEYNOTE_PREVIEW_ONLY: showing embedded slide previews; native text, search, object inspection, builds, animations, and transitions are unavailable",
-            )
-            .in_part(DOCUMENT_COMPONENT),
-        );
-    } else {
+    if native.slides != 0 {
         diagnostics.push(
             Diagnostic::warning(
                 DiagnosticCode::UnsupportedFeature,
@@ -9294,30 +9119,39 @@ fn keynote_preview_document(
             )
             .in_part(DOCUMENT_COMPONENT),
         );
-        if native.unsupported_drawables != 0 {
-            diagnostics.push(
-                Diagnostic::warning(
-                    DiagnosticCode::UnsupportedFeature,
-                    Phase::Render,
-                    Fidelity::Approximate,
-                    format!(
-                        "IWORK_KEYNOTE_DRAWABLES_UNSUPPORTED: {} native drawable references were not rendered",
-                        native.unsupported_drawables
-                    ),
-                )
-                .in_part(DOCUMENT_COMPONENT),
-            );
-        }
     }
-    if missing_previews != 0 {
+    if native.unsupported_drawables != 0 {
         diagnostics.push(
             Diagnostic::warning(
                 DiagnosticCode::UnsupportedFeature,
                 Phase::Render,
                 Fidelity::Approximate,
                 format!(
-                    "IWORK_SLIDE_PREVIEW_MISSING: {missing_previews} Keynote slides have no supported embedded preview"
+                    "IWORK_KEYNOTE_DRAWABLES_UNSUPPORTED: {} native drawable references were not rendered",
+                    native.unsupported_drawables
                 ),
+            )
+            .in_part(DOCUMENT_COMPONENT),
+        );
+    }
+    if missing_slides != 0 {
+        diagnostics.push(
+            Diagnostic::warning(
+                DiagnosticCode::UnsupportedFeature,
+                Phase::Render,
+                Fidelity::Omitted,
+                format!("IWORK_KEYNOTE_SLIDE_MISSING: {missing_slides} native slide components could not be resolved"),
+            )
+            .in_part(DOCUMENT_COMPONENT),
+        );
+    }
+    if show.size.is_none() {
+        diagnostics.push(
+            Diagnostic::warning(
+                DiagnosticCode::ApproximateLayout,
+                Phase::Layout,
+                Fidelity::Approximate,
+                "Keynote slide dimensions unavailable; using 1024 by 768",
             )
             .in_part(DOCUMENT_COMPONENT),
         );
@@ -19987,22 +19821,6 @@ fn parse_iwork_data_info(bytes: &[u8]) -> Result<Option<(u64, String)>, Diagnost
     Ok(Some((identifier, format!("Data/{file_name}"))))
 }
 
-fn iwork_slide_preview_part(part: &str) -> bool {
-    let Some(name) = part.strip_prefix("Data/st-") else {
-        return false;
-    };
-    let name = name.to_ascii_lowercase();
-    name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".png")
-}
-
-fn preview_properties(
-    part: &str,
-    bytes: &[u8],
-    limits: Limits,
-) -> Result<(&'static str, f32, f32), Diagnostic> {
-    iwork_image_properties(part, bytes, limits)
-}
-
 fn iwork_image_properties(
     part: &str,
     bytes: &[u8],
@@ -23789,59 +23607,13 @@ mod tests {
     }
 
     #[test]
-    fn identifies_pages_numbers_and_keynote_from_native_contents() {
-        let cases = [
-            (
-                10_000,
-                None,
-                DocumentFormat::Pages,
-                DocumentKind::Text,
-                UnitKind::Page,
-            ),
-            (
-                1,
-                Some("Index/Slide-42.iwa"),
-                DocumentFormat::Keynote,
-                DocumentKind::Presentation,
-                UnitKind::Slide,
-            ),
-        ];
-
-        for (message_type, marker, format, kind, unit_kind) in cases {
+    fn preview_only_packages_report_missing_native_content() {
+        for (message_type, marker) in [(10_000, None), (1, Some("Index/Slide-42.iwa"))] {
             let bytes = iwork_package(message_type, marker, "preview.jpg", &jpeg(3, 2));
-            let document = detect_and_parse(&bytes, Limits::default())
-                .expect("native iWork package should parse")
-                .expect("native iWork package should be detected");
-
-            assert_eq!(document.format, Some(format));
-            assert_eq!(document.kind, Some(kind));
-            assert_eq!(document.units.len(), 1);
-            assert_eq!(document.units[0].kind, unit_kind);
-            assert_eq!(
-                (document.units[0].width, document.units[0].height),
-                (3.0, 2.0)
-            );
-            assert_eq!((document.units[0].rows, document.units[0].columns), (0, 0));
-            assert_eq!(document.objects.len(), 1);
-            assert!(matches!(
-                &document.objects[0].source.locator,
-                SourceLocator::Iwork {
-                    kind: "preview",
-                    component,
-                } if component == "preview.jpg"
-            ));
-            assert!(matches!(
-                &document.objects[0].visual,
-                Visual::Image { media_type, .. } if media_type == "image/jpeg"
-            ));
-            assert_eq!(document.diagnostics.len(), 1);
-            assert!(
-                document.diagnostics[0]
-                    .message
-                    .starts_with("IWORK_PREVIEW_ONLY:")
-            );
-            assert_eq!(document.diagnostics[0].severity, Severity::Warning);
-            crate::protocol::encode(&document).expect("iWork preview document should encode");
+            let error = detect_and_parse(&bytes, Limits::default()).unwrap_err();
+            assert_eq!(error.code, DiagnosticCode::UnsupportedFeature);
+            assert_eq!(error.location.part.as_deref(), Some(DOCUMENT_COMPONENT));
+            assert!(error.message.starts_with("IWORK_NATIVE_CONTENT_MISSING:"));
         }
     }
 
@@ -24311,12 +24083,10 @@ mod tests {
         let mut layout_state = protobuf_message(5, &section);
         layout_state.extend_from_slice(&protobuf_varint(6, 22));
         let view_state = iwa_stream(&[iwa_archive(3, 10_131, &layout_state, &[])]);
-        let preview = jpeg(3, 2);
         let package = stored_zip(&[
             ("Index/Document.iwa", &document),
             ("Index/ViewState-3.iwa", &view_state),
             ("Metadata/Properties.plist", PROPERTIES),
-            ("preview.jpg", &preview),
         ]);
 
         let parsed = detect_and_parse(&package, Limits::default())
@@ -25097,7 +24867,7 @@ trailer << /Root 1 0 R >>
             "Index/MasterSlide-1.iwa",
             "Index/Slide1.iwa",
         ] {
-            let keynote = iwa_keynote_document();
+            let keynote = keynote_document_with_slide_previews();
             let marker_iwa = iwa_document(6);
             let package = stored_zip(&[
                 ("Index/Document.iwa", &keynote),
@@ -25113,7 +24883,7 @@ trailer << /Root 1 0 R >>
     }
 
     #[test]
-    fn exposes_embedded_keynote_slide_previews_in_native_order() {
+    fn preserves_native_slide_order_without_painting_saved_previews() {
         let document = keynote_document_with_slide_previews();
         let metadata = iwa_stream(&[iwa_archive(
             2,
@@ -25140,35 +24910,17 @@ trailer << /Root 1 0 R >>
             .unwrap();
         assert_eq!(document.format, Some(DocumentFormat::Keynote));
         assert_eq!(document.units.len(), 3);
-        assert_eq!(document.objects.len(), 3);
+        assert!(document.objects.is_empty());
         assert!(document.units.iter().all(|unit| {
             (unit.width - 21.333_334).abs() < 0.001 && (unit.height - 12.0).abs() < 0.001
         }));
-        assert_eq!(
-            document
-                .objects
-                .iter()
-                .map(|object| object.source.part.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "preview.png",
-                "Data/st-slide-two.png",
-                "Data/st-slide-three.png",
-            ]
-        );
-        assert!(document.objects.iter().all(|object| matches!(
-            object.source.locator,
-            SourceLocator::Iwork {
-                kind: "slide-preview",
-                ..
-            }
-        )));
         assert!(
-            document.diagnostics[0]
-                .message
-                .starts_with("IWORK_KEYNOTE_PREVIEW_ONLY:")
+            document
+                .diagnostics
+                .iter()
+                .any(|d| d.fidelity == crate::diagnostic::Fidelity::Omitted)
         );
-        crate::protocol::encode(&document).expect("multi-slide Keynote preview should encode");
+        crate::protocol::encode(&document).unwrap();
     }
 
     #[test]
@@ -26937,20 +26689,10 @@ trailer << /Root 1 0 R >>
     }
 
     #[test]
-    fn accepts_a_verified_root_png_preview() {
+    fn missing_native_content_is_not_replaced_by_a_root_png() {
         let bytes = iwork_package(10_000, None, "preview.png", &png(7, 5));
-        let document = detect_and_parse(&bytes, Limits::default())
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(
-            (document.units[0].width, document.units[0].height),
-            (7.0, 5.0)
-        );
-        assert!(matches!(
-            &document.objects[0].visual,
-            Visual::Image { media_type, .. } if media_type == "image/png"
-        ));
+        let error = detect_and_parse(&bytes, Limits::default()).unwrap_err();
+        assert!(error.message.starts_with("IWORK_NATIVE_CONTENT_MISSING:"));
     }
 
     #[test]
@@ -27076,7 +26818,7 @@ trailer << /Root 1 0 R >>
     }
 
     #[test]
-    fn rejects_iwork_without_a_root_preview_instead_of_guessing_an_asset() {
+    fn rejects_empty_native_content_instead_of_guessing_an_asset() {
         let iwa = iwa_document(10_000);
         let asset = jpeg(4, 3);
         let bytes = stored_zip(&[
@@ -27087,19 +26829,24 @@ trailer << /Root 1 0 R >>
 
         let error = detect_and_parse(&bytes, Limits::default()).unwrap_err();
         assert_eq!(error.code, DiagnosticCode::UnsupportedFeature);
-        assert!(error.message.starts_with("IWORK_PREVIEW_MISSING:"));
+        assert!(error.message.starts_with("IWORK_NATIVE_CONTENT_MISSING:"));
     }
 
     #[test]
-    fn rejects_spoofed_preview_bytes_and_excessive_dimensions() {
-        let spoofed = iwork_package(10_000, None, "preview.jpg", b"not a jpeg");
-        let error = detect_and_parse(&spoofed, Limits::default()).unwrap_err();
+    fn rejects_spoofed_image_bytes_and_excessive_dimensions() {
+        let error =
+            super::iwork_image_properties("Data/image.jpg", b"not a jpeg", Limits::default())
+                .unwrap_err();
         assert_eq!(error.code, DiagnosticCode::FormatInvalid);
         assert_eq!(error.phase, Phase::Parse);
-        assert_eq!(error.location.part.as_deref(), Some("preview.jpg"));
+        assert_eq!(error.location.part.as_deref(), Some("Data/image.jpg"));
 
-        let oversized = iwork_package(10_000, None, "preview.png", &png(10_000, 10_000));
-        let error = detect_and_parse(&oversized, Limits::default()).unwrap_err();
+        let error = super::iwork_image_properties(
+            "Data/image.png",
+            &png(10_000, 10_000),
+            Limits::default(),
+        )
+        .unwrap_err();
         assert_eq!(error.code, DiagnosticCode::ImageDimensionLimit);
     }
 
@@ -27247,7 +26994,7 @@ trailer << /Root 1 0 R >>
 
     #[test]
     fn shares_deflate_and_snappy_operation_budgets() {
-        let iwa = iwa_document(10_000);
+        let iwa = keynote_document_with_slide_previews();
         let compressed_iwa = raw_deflate_stored(&iwa);
         let (_, deflate_operations) = crate::deflate::decompress_with_limit(
             &compressed_iwa,
@@ -27285,11 +27032,12 @@ trailer << /Root 1 0 R >>
     }
 
     #[test]
-    fn validates_complete_png_and_jpeg_preview_structures() {
+    fn validates_complete_png_and_jpeg_image_structures() {
         let mut missing_iend = png(3, 2);
         missing_iend.truncate(missing_iend.len() - 12);
-        let bytes = iwork_package(10_000, None, "preview.png", &missing_iend);
-        let error = detect_and_parse(&bytes, Limits::default()).unwrap_err();
+        let error =
+            super::iwork_image_properties("Data/image.png", &missing_iend, Limits::default())
+                .unwrap_err();
         assert_eq!(error.code, DiagnosticCode::FormatInvalid);
         assert_eq!(error.phase, Phase::Parse);
 
@@ -27299,15 +27047,17 @@ trailer << /Root 1 0 R >>
             .position(|window| window == b"IDAT")
             .unwrap();
         bad_later_chunk[idat + 4] ^= 1;
-        let bytes = iwork_package(10_000, None, "preview.png", &bad_later_chunk);
-        let error = detect_and_parse(&bytes, Limits::default()).unwrap_err();
+        let error =
+            super::iwork_image_properties("Data/image.png", &bad_later_chunk, Limits::default())
+                .unwrap_err();
         assert_eq!(error.code, DiagnosticCode::FormatInvalid);
         assert_eq!(error.phase, Phase::Parse);
 
         let mut missing_eoi = jpeg(3, 2);
         missing_eoi.truncate(missing_eoi.len() - 2);
-        let bytes = iwork_package(10_000, None, "preview.jpg", &missing_eoi);
-        let error = detect_and_parse(&bytes, Limits::default()).unwrap_err();
+        let error =
+            super::iwork_image_properties("Data/image.jpg", &missing_eoi, Limits::default())
+                .unwrap_err();
         assert_eq!(error.code, DiagnosticCode::FormatInvalid);
         assert_eq!(error.phase, Phase::Parse);
     }
@@ -27404,13 +27154,17 @@ trailer << /Root 1 0 R >>
     #[test]
     fn top_level_dispatch_reaches_iwork_before_the_strict_native_zip_probe() {
         let preview = jpeg(3, 2);
-        let bytes = iwork_package(10_000, None, "preview.jpg", &preview);
+        let bytes = iwork_package_with_iwa(
+            &keynote_document_with_slide_previews(),
+            "preview.jpg",
+            &preview,
+        );
         let bytes = with_redundant_local_zip64_on_last_entry(bytes, preview.len() as u64);
 
         let document = crate::format::detect_and_parse(&bytes, Limits::default())
             .expect("top-level dispatch should accept Apple's bounded ZIP quirk")
             .expect("top-level dispatch should identify iWork");
-        assert_eq!(document.format, Some(DocumentFormat::Pages));
+        assert_eq!(document.format, Some(DocumentFormat::Keynote));
     }
 
     #[test]
@@ -27446,7 +27200,7 @@ trailer << /Root 1 0 R >>
     }
 
     fn iwork_package_with_properties(properties: &[u8]) -> Vec<u8> {
-        let iwa = iwa_document(10_000);
+        let iwa = keynote_document_with_slide_previews();
         let preview = jpeg(3, 2);
         stored_zip(&[
             ("Index/Document.iwa", &iwa),

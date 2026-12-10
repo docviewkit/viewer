@@ -44,7 +44,7 @@ Viewer 提供只读预览。文档存储、授权与业务流程由你的应用�
 | Apple iWork | `.pages`、`.numbers`、`.key` 单文件包 |
 | 文本与表格数据 | CSV 和 RTF |
 
-不同格式和文档的兼容性和渲染深度存在差异。请用真实文件体验[在线 Demo](https://docviewkit.com/zh-cn/demo/)，并查看[支持格式与限制](https://docviewkit.com/docs/supported-formats/)。部分旧版 iWork 路径仍返回内嵌预览，这是尚待补齐的实现缺口，不能据此判断原生内容渲染或保真度。
+不同格式和文档的兼容性和渲染深度存在差异。请用真实文件体验[在线 Demo](https://docviewkit.com/zh-cn/demo/)，并查看[支持格式与限制](https://docviewkit.com/docs/supported-formats/)。
 
 ## 快速开始
 

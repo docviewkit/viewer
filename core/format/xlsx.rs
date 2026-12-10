@@ -6587,11 +6587,12 @@ fn parse_worksheet_drawing(
                             active.text_body_depth = (!empty).then_some(depth);
                         } else if local == "bodyPr" {
                             active.vertical_align =
-                                match optional_attribute(&attributes, "anchor", part)?.as_deref() {
-                                    Some("ctr") => TextVerticalAlign::Center,
-                                    Some("b") => TextVerticalAlign::Bottom,
-                                    _ => TextVerticalAlign::Top,
-                                };
+                                optional_attribute(&attributes, "anchor", part)?
+                                    .as_deref()
+                                    .map_or(
+                                        TextVerticalAlign::Top,
+                                        super::drawingml::drawingml_vertical_align,
+                                    );
                             active.wrap = super::drawingml::drawingml_text_wrap(&attributes, part)?;
                         } else if local == "scene3d"
                             && (active.properties_depth.is_some()
@@ -13128,6 +13129,7 @@ mod tests {
             panic!("worksheet shape payload was lost");
         };
         assert!(!shape.wrap);
+        assert_eq!(shape.vertical_align, super::TextVerticalAlign::Center);
         assert_eq!(shape.fill, super::Paint::Solid(0x4472_c4ff));
         assert_eq!(
             shape.outer_shadow.as_ref().map(|effect| effect.scale_y),

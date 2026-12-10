@@ -51,6 +51,90 @@ where
     parse_xml_shared(&input, limits, &mut on_event)
 }
 
+/// Resolve names against declarations in scope at the current element.
+pub(crate) struct XmlNamespaces<'a>(Vec<(&'a str, Cow<'a, str>)>);
+
+impl XmlNamespaces<'_> {
+    #[cfg(any(feature = "odf-formats", feature = "legacy-office-formats"))]
+    pub(crate) fn attribute<'a>(
+        &self,
+        attributes: &[XmlAttribute<'a>],
+        namespace: &str,
+        local: &str,
+    ) -> Result<Option<Cow<'a, str>>, Diagnostic> {
+        attributes
+            .iter()
+            .find(|attribute| {
+                attribute
+                    .name
+                    .split_once(':')
+                    .is_some_and(|(prefix, name)| {
+                        name == local && self.resolve(prefix) == Some(namespace)
+                    })
+            })
+            .map(|attribute| decode_xml_text(attribute.value))
+            .transpose()
+    }
+
+    pub(crate) fn resolve(&self, prefix: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(key, _)| *key == prefix)
+            .map(|(_, uri)| uri.as_ref())
+    }
+}
+
+#[cfg(any(feature = "odf-formats", feature = "legacy-office-formats"))]
+pub(crate) fn parse_namespaced_xml(
+    input: &[u8],
+    limits: Limits,
+    mut on_event: impl FnMut(XmlEvent<'_>, &XmlNamespaces<'_>) -> Result<(), Diagnostic>,
+) -> Result<XmlSummary, Diagnostic> {
+    let input = xml_utf8_input(input, limits)?;
+    parse_namespaced_shared(&input, limits, &mut on_event)
+}
+
+fn parse_namespaced_shared<'a>(
+    input: &'a [u8],
+    limits: Limits,
+    on_event: &mut dyn FnMut(XmlEvent<'a>, &XmlNamespaces<'a>) -> Result<(), Diagnostic>,
+) -> Result<XmlSummary, Diagnostic> {
+    let mut namespaces = XmlNamespaces(Vec::new());
+    let mut frames = Vec::new();
+    parse_xml_shared(input, limits, &mut |event| {
+        let restore = match &event {
+            XmlEvent::StartElement {
+                attributes, empty, ..
+            } => {
+                let saved = namespaces.0.len();
+                for attribute in attributes {
+                    if let Some(prefix) = attribute.name.strip_prefix("xmlns:") {
+                        namespaces
+                            .0
+                            .push((prefix, decode_xml_text(attribute.value)?));
+                    } else if attribute.name == "xmlns" {
+                        namespaces.0.push(("", decode_xml_text(attribute.value)?));
+                    }
+                }
+                if *empty {
+                    Some(saved)
+                } else {
+                    frames.push(saved);
+                    None
+                }
+            }
+            XmlEvent::EndElement { .. } => frames.pop(),
+            _ => None,
+        };
+        on_event(event, &namespaces)?;
+        if let Some(saved) = restore {
+            namespaces.0.truncate(saved);
+        }
+        Ok(())
+    })
+}
+
 /// Select MCE alternatives before format adapters consume the XML. Wrappers are
 /// removed, so every consumer (including text-box extraction) sees the same tree.
 pub fn parse_ooxml<F>(input: &[u8], limits: Limits, on_event: F) -> Result<XmlSummary, Diagnostic>
@@ -81,37 +165,20 @@ fn parse_ooxml_shared<'a>(
     on_event: &mut dyn FnMut(XmlEvent<'a>) -> Result<(), Diagnostic>,
 ) -> Result<XmlSummary, Diagnostic> {
     struct Frame {
-        namespaces: usize,
         emit: bool,
         hidden: bool,
         chosen: Option<bool>,
     }
-    let mut namespaces = Vec::<(&str, Cow<'_, str>)>::new();
     let mut frames = Vec::<Frame>::new();
-    parse_xml_shared(input, limits, &mut |event| {
+    parse_namespaced_shared(input, limits, &mut |event, namespaces| {
         match event {
             XmlEvent::StartElement {
                 name,
                 attributes,
                 empty,
             } => {
-                let saved = namespaces.len();
-                for attribute in &attributes {
-                    if let Some(prefix) = attribute.name.strip_prefix("xmlns:") {
-                        namespaces.push((prefix, decode_xml_text(attribute.value)?));
-                    } else if attribute.name == "xmlns" {
-                        namespaces.push(("", decode_xml_text(attribute.value)?));
-                    }
-                }
-                let resolve = |prefix: &str| {
-                    namespaces
-                        .iter()
-                        .rev()
-                        .find(|(key, _)| *key == prefix)
-                        .map(|(_, value)| value.as_ref())
-                };
                 let (prefix, local) = name.split_once(':').unwrap_or(("", name));
-                let mce = resolve(prefix)
+                let mce = namespaces.resolve(prefix)
                     == Some("http://schemas.openxmlformats.org/markup-compatibility/2006");
                 let mut hidden = frames.last().is_some_and(|frame| frame.hidden);
                 let wrapper = mce && matches!(local, "AlternateContent" | "Choice" | "Fallback");
@@ -129,7 +196,7 @@ fn parse_ooxml_shared<'a>(
                                 .is_some_and(|value| {
                                     !value.trim().is_empty()
                                         && value.split_whitespace().all(|prefix| {
-                                            resolve(prefix).is_some_and(|uri| {
+                                            namespaces.resolve(prefix).is_some_and(|uri| {
                                                 ooxml_namespace_supported(uri)
                                                     && !excluded.contains(&uri)
                                             })
@@ -143,7 +210,6 @@ fn parse_ooxml_shared<'a>(
                 let emit = !hidden && !wrapper;
                 if !empty {
                     frames.push(Frame {
-                        namespaces: saved,
                         emit,
                         hidden,
                         chosen: (mce && local == "AlternateContent").then_some(false),
@@ -156,13 +222,9 @@ fn parse_ooxml_shared<'a>(
                         empty,
                     })?;
                 }
-                if empty {
-                    namespaces.truncate(saved);
-                }
             }
             XmlEvent::EndElement { name } => {
                 if let Some(frame) = frames.pop() {
-                    namespaces.truncate(frame.namespaces);
                     if frame.emit {
                         on_event(XmlEvent::EndElement { name })?;
                     }

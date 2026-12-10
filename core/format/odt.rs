@@ -8181,7 +8181,8 @@ fn resolve_odf_page_fields(objects: &mut [Object], page_count: u32, starts: &[(u
                 start.saturating_add(object.unit_index - page)
             })
             .to_string();
-        page_fields::resolve_object(object, &number, &count);
+        page_fields::resolve_object_slot(object, PAGE_NUMBER_SLOT, &number);
+        page_fields::resolve_object_slot(object, PAGE_COUNT_SLOT, &count);
     }
 }
 

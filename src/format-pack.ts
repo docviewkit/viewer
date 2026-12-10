@@ -502,7 +502,10 @@ export class FormatPackRuntime implements OfficeEngine {
     }
     const payload = await pack.load(candidate);
     const createPackEngine = this.#createPackEngine;
-    if (this.#closed || createPackEngine === undefined) throw closedError();
+    if (this.#closed || createPackEngine === undefined) {
+      if (isOfficeEngine(payload)) payload.close();
+      throw closedError();
+    }
     const engine = isOfficeEngine(payload)
       ? payload
       : await createPackEngine(candidate, payload);

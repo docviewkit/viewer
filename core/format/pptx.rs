@@ -6536,11 +6536,7 @@ fn parse_presentation_part(
                             current.text_inset_bottom = signed_numeric_attribute(&attributes, "bIns", part)?
                                 .map_or(current.text_inset_bottom, |value| value as f32 / EMU_PER_CSS_PIXEL);
                             if let Some(anchor) = string_attribute(&attributes, "anchor", part)? {
-                                current.vertical_align = Some(match anchor.as_str() {
-                                    "ctr" => TextVerticalAlign::Center,
-                                    "b" => TextVerticalAlign::Bottom,
-                                    _ => TextVerticalAlign::Top,
-                                });
+                                current.vertical_align = Some(super::drawingml::drawingml_vertical_align(&anchor));
                             }
                             if let Some(vertical) = string_attribute(&attributes, "vert", part)? {
                                 current.text_orientation =
@@ -7592,11 +7588,7 @@ fn parse_presentation_part(
                                     .or(signed_numeric_attribute(&attributes, "bIns", part)?)
                                     .map_or(4.8, |value| value as f32 / EMU_PER_CSS_PIXEL);
                                 if let Some(anchor) = string_attribute(&attributes, "anchor", part)? {
-                                    cell.vertical_align = match anchor.as_str() {
-                                        "ctr" => TextVerticalAlign::Center,
-                                        "b" => TextVerticalAlign::Bottom,
-                                        _ => TextVerticalAlign::Top,
-                                    };
+                                    cell.vertical_align = super::drawingml::drawingml_vertical_align(&anchor);
                                 }
                                 if let Some(vertical) = string_attribute(&attributes, "vert", part)? {
                                     cell.text_orientation =
@@ -19581,6 +19573,42 @@ mod tests {
             check(&object.visual, &mut found);
         }
         assert_eq!(found, 2);
+    }
+
+    #[test]
+    fn missing_body_anchor_inherits_layout_but_explicit_top_overrides_it() {
+        const LAYOUT: &str = "ppt/slideLayouts/slideLayout1.xml";
+        const RELS: &str = "ppt/slides/_rels/slide1.xml.rels";
+        let original = Package::open(
+            include_bytes!("../../tests/fixtures/placeholder-priority.pptx"),
+            Limits::default(),
+        )
+        .unwrap();
+        let layout = original.required_part(LAYOUT).unwrap();
+        let centered = std::str::from_utf8(&layout)
+            .unwrap()
+            .replace("<a:bodyPr", r#"<a:bodyPr anchor="ctr""#);
+        let bytes = stored_zip(&[
+            (SLIDE_PART, &original.required_part(SLIDE_PART).unwrap()),
+            (RELS, &original.required_part(RELS).unwrap()),
+            (LAYOUT, centered.as_bytes()),
+        ]);
+        let package = Package::open(&bytes, Limits::default()).unwrap();
+        let mut objects = Vec::new();
+        parse_test_slide(&package, &mut objects, &mut Vec::new()).unwrap();
+        for (text, expected) in [
+            ("aaa", super::TextVerticalAlign::Center),
+            ("bbb", super::TextVerticalAlign::Top),
+        ] {
+            let shape = objects
+                .iter()
+                .find(|o| o.text.as_deref() == Some(text))
+                .unwrap();
+            assert_eq!(
+                super::visual_text_vertical_align(&shape.visual),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

@@ -79,7 +79,7 @@ function installPageSampler() {
       }
       return { darkest, lines };
     }
-    return { top: strip(0, .06), body: strip(.06, .25), bottom: strip(.94, 1) };
+    return { top: strip(0, .06), body: strip(.06, .25), middle: strip(.44, .56), footer: strip(.8, 1), bottom: strip(.94, 1) };
   };
 }
 
@@ -98,15 +98,54 @@ for (const browserType of [chromium, webkit]) {
     const browser = await browserType.launch();
     t.after(() => browser.close());
     const page = await browser.newPage();
-    await page.goto(new URL("examples/viewer.html?fixture=word-footer-page-count.docx", url).href);
-    await page.waitForFunction(() => document.documentElement.dataset.ready === "true");
-    const viewer = page.locator("#viewer");
-    assert.equal(await viewer.evaluate(element => element.state.unitCount), 2);
-    await viewer.locator('[data-action="interaction-mode"][data-interaction-mode="text"]').click();
-    for (const unitIndex of [0, 1]) {
-      await viewer.evaluate((element, unitIndex) => element.reveal({ kind: "unit", unitIndex }), unitIndex);
-      const footer = viewer.locator(`[data-object-id="docx:footer:${unitIndex}:0"][data-layout-source="render"]`);
-      assert.equal((await footer.textContent()).replaceAll(" ", ""), `第${unitIndex + 1}页/共2页`);
+    const original = "word-footer-page-count.docx";
+    const roman = "roman-footer.docx";
+    const bytes = await readFile(new URL(`../tests/fixtures/${original}`, import.meta.url));
+    const romanFooter = writeZipEntries(readZipEntries(bytes).map(entry => {
+      if (entry.name !== "word/footer1.xml") return entry;
+      const xml = new TextDecoder().decode(entry.data)
+        .replace('w:instr="PAGE"', 'w:instr="PAGE \\* ROMAN"')
+        .replace('w:instr="NUMPAGES"', 'w:instr="NUMPAGES \\* roman"');
+      return { ...entry, data: new TextEncoder().encode(xml) };
+    }));
+    await page.route(`**/tests/fixtures/${roman}`, route => route.fulfill({ body: Buffer.from(romanFooter) }));
+    for (const [file, expected] of [
+      [original, ["第1页/共2页", "第2页/共2页"]],
+      [roman, ["第I页/共ii页", "第II页/共ii页"]],
+    ]) {
+      await page.goto(new URL(`examples/viewer.html?fixture=${file}`, url).href);
+      await page.waitForFunction(() => document.documentElement.dataset.ready === "true");
+      const viewer = page.locator("#viewer");
+      assert.equal(await viewer.evaluate(element => element.state.unitCount), 2);
+      await viewer.locator('[data-action="interaction-mode"][data-interaction-mode="text"]').click();
+      for (const [unitIndex, text] of expected.entries()) {
+        await viewer.evaluate((element, index) => element.reveal({ kind: "unit", unitIndex: index }), unitIndex);
+        const footer = viewer.locator(`[data-object-id="docx:footer:${unitIndex}:0"][data-layout-source="render"]`);
+        assert.equal((await footer.textContent()).replaceAll(" ", ""), text);
+      }
+    }
+  });
+
+  test(`${browserType.name()} paints a centered Word drawing at its declared anchor`, async t => {
+    const browser = await browserType.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1250, height: 1400 } });
+    await page.addInitScript(installPageSampler);
+    for (const reference of ["page", "paragraph", "line"]) {
+      const file = `center-${reference}.docx`;
+      const bytes = writeZipEntries(entries.map(entry => {
+        if (entry.name !== "word/footer1.xml") return entry;
+        const xml = new TextDecoder().decode(entry.data).replace(
+          '<wp:positionV relativeFrom="page"><wp:align>bottom',
+          `<wp:positionV relativeFrom="${reference}"><wp:align>center`);
+        return { ...entry, data: new TextEncoder().encode(xml) };
+      }));
+      await page.route(`**/tests/fixtures/${file}`, route => route.fulfill({ body: Buffer.from(bytes) }));
+      await page.goto(new URL(`examples/viewer.html?fixture=${file}`, url).href);
+      await page.waitForFunction(() => document.documentElement.dataset.ready === "true");
+      const pixels = await page.locator(".surface").evaluate(canvas => window.sampleWordPage(canvas));
+      assert.equal(pixels.middle.lines, reference === "page" ? 1 : 0, reference);
+      assert.equal(pixels.footer.lines, reference === "page" ? 0 : 1, reference);
     }
   });
 

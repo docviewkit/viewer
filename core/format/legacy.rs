@@ -12348,7 +12348,7 @@ fn parse_ppt(
         limits,
     };
     let (slide_persist_ids, master_persist_ids, note_persist_ids) =
-        parse_live_document(&stream, &live_directory, &mut state)?;
+        parse_live_document(&stream, &live_directory, &mut state, diagnostics)?;
     let mut master_chains =
         HashMap::<u32, (Vec<PptRecord>, Option<PptColorScheme>, PptMasterTextStyles)>::new();
     let mut master_contents = HashMap::<(u32, Option<PptColorScheme>), NativeSlide>::new();
@@ -13101,6 +13101,7 @@ fn parse_live_document(
     bytes: &[u8],
     live_directory: &LivePersistDirectory,
     state: &mut PptParseState,
+    diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(Vec<u32>, HashMap<u32, u32>, HashMap<u32, u32>), Diagnostic> {
     let document_offset = usize::try_from(
         *live_directory
@@ -13163,22 +13164,29 @@ fn parse_live_document(
                         "DocumentContainer has an invalid master SlideListWithText",
                     ));
                 }
-                parse_live_master_list(
+                parse_live_persist_list(
                     bytes,
                     record,
                     live_directory,
                     &mut master_persist_ids,
                     state,
+                    None,
                 )?;
             }
-            RT_SLIDE_LIST_WITH_TEXT if record.instance() == 2 && record.version() == 0x000f => {
-                parse_live_master_list(
-                    bytes,
-                    record,
-                    live_directory,
-                    &mut note_persist_ids,
-                    state,
-                )?;
+            RT_SLIDE_LIST_WITH_TEXT if record.instance() == 2 => {
+                let result = if record.version() == 0x000f {
+                    parse_live_persist_list(
+                        bytes,
+                        record,
+                        live_directory,
+                        &mut note_persist_ids,
+                        state,
+                        Some(diagnostics),
+                    )
+                } else {
+                    Err(format_error(PPT_STREAM, "invalid notes SlideListWithText"))
+                };
+                super::optional_speaker_notes(result, diagnostics)?;
             }
             RT_SOUND_COLLECTION if record.version() == 0x000f => {
                 parse_ppt_sound_collection(bytes, record, state)?;
@@ -13447,38 +13455,55 @@ fn parse_ppt_embedded_wav_reference(
         .zip(sound_id.filter(|value| *value != 0)))
 }
 
-fn parse_live_master_list(
+fn parse_live_persist_list(
     bytes: &[u8],
-    master_list: PptRecord,
+    list: PptRecord,
     live_directory: &LivePersistDirectory,
     persist_ids: &mut HashMap<u32, u32>,
     state: &mut PptParseState,
+    mut note_diagnostics: Option<&mut Vec<Diagnostic>>,
 ) -> Result<(), Diagnostic> {
-    let mut cursor = master_list.body_start;
-    while cursor < master_list.body_end {
-        let record = ppt_record_at(bytes, cursor, master_list.body_end, state.limits)?;
+    let mut cursor = list.body_start;
+    while cursor < list.body_end {
+        let record = ppt_record_at(bytes, cursor, list.body_end, state.limits)?;
         consume_ppt_record(&mut state.record_count, state.limits)?;
         if record.record_type == RT_SLIDE_PERSIST_ATOM {
-            if record.version() != 0
-                || record.instance() != 0
-                || record.body_end - record.body_start != 0x14
-            {
-                return Err(format_error(
-                    PPT_STREAM,
-                    "master SlideListWithText has an invalid SlidePersistAtom",
-                ));
-            }
-            let persist_id = read_u32(bytes, record.body_start, PPT_STREAM)?;
-            let slide_id = read_u32(bytes, record.body_start + 12, PPT_STREAM)?;
-            if persist_id == 0
-                || !live_directory.offsets.contains_key(&persist_id)
-                || slide_id == 0
-                || persist_ids.insert(slide_id, persist_id).is_some()
-            {
-                return Err(format_error(
-                    PPT_STREAM,
-                    "master SlidePersistAtom references an invalid or duplicate persist object",
-                ));
+            let result = (|| {
+                if record.version() != 0
+                    || record.instance() != 0
+                    || record.body_end - record.body_start != 0x14
+                {
+                    return Err(format_error(PPT_STREAM, "invalid SlidePersistAtom"));
+                }
+                let persist_id = read_u32(bytes, record.body_start, PPT_STREAM)?;
+                let slide_id = read_u32(bytes, record.body_start + 12, PPT_STREAM)?;
+                if persist_id == 0
+                    || !live_directory.offsets.contains_key(&persist_id)
+                    || slide_id == 0
+                {
+                    return Err(format_error(
+                        PPT_STREAM,
+                        "SlidePersistAtom references an invalid persist object",
+                    ));
+                }
+                match persist_ids.entry(slide_id) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(persist_id);
+                        Ok(())
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        if note_diagnostics.is_some() {
+                            // Never associate ambiguous note IDs with either slide.
+                            entry.insert(0);
+                        }
+                        Err(format_error(PPT_STREAM, "duplicate SlidePersistAtom ID"))
+                    }
+                }
+            })();
+            if let Some(diagnostics) = note_diagnostics.as_deref_mut() {
+                super::optional_speaker_notes(result, diagnostics)?;
+            } else {
+                result?;
             }
         } else {
             classify_ppt_record(record, state);

@@ -44,7 +44,7 @@ The Viewer is read-only. Your application owns document storage, authorization a
 | Apple iWork | `.pages`, `.numbers`, `.key` single-file packages |
 | Text and tabular data | CSV and RTF |
 
-Compatibility and rendering depth vary by format and document. Try your actual files in the [online Demo](https://docviewkit.com/en/demo/) and check the [supported formats and limits](https://docviewkit.com/docs/supported-formats/). Some legacy iWork paths still return embedded previews; these remain implementation gaps and do not establish native-content rendering or fidelity.
+Compatibility and rendering depth vary by format and document. Try your actual files in the [online Demo](https://docviewkit.com/en/demo/) and check the [supported formats and limits](https://docviewkit.com/docs/supported-formats/).
 
 ## Get started
 

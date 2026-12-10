@@ -31,6 +31,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn body_anchor_maps_explicit_values_across_ooxml_hosts() {
+        use crate::model::TextVerticalAlign::{Bottom, Center, Top};
+        for (anchor, expected) in [("ctr", Center), ("b", Bottom), ("t", Top), ("unknown", Top)] {
+            assert_eq!(super::drawingml_vertical_align(anchor), expected);
+        }
+    }
+
     fn check_supplied_rotated_category_labels(host: &[u8], chart_part: &str) {
         let source = Package::open(
             include_bytes!("../../../tests/fixtures/chart-text-can-overlap.xlsx"),

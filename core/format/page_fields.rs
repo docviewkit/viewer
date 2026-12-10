@@ -7,70 +7,58 @@ use crate::model::{Object, Visual};
 pub(super) const PAGE_NUMBER_SLOT: &str = "\u{FFFE}";
 pub(super) const PAGE_COUNT_SLOT: &str = "\u{FFFF}";
 
-pub(super) fn resolve_text(text: &mut String, number: &str, count: &str) {
-    for (slot, replacement) in [(PAGE_NUMBER_SLOT, number), (PAGE_COUNT_SLOT, count)] {
-        if text.contains(slot) {
-            *text = text.replace(slot, replacement);
-        }
-    }
-}
-
-pub(super) fn resolve_object(object: &mut Object, number: &str, count: &str) {
-    resolve_visual(
-        &mut object.visual,
-        object.text.as_deref().unwrap_or_default(),
-        number,
-        count,
-    );
+pub(super) fn resolve_object_slot(object: &mut Object, slot: &str, replacement: &str) {
+    let source = object.text.as_deref().unwrap_or_default();
+    resolve_visual(&mut object.visual, source, slot, replacement);
     if let Some(text) = &mut object.text {
-        resolve_text(text, number, count);
+        replace_slot(text, slot, replacement);
     }
 }
 
-fn resolve_visual(visual: &mut Visual, source: &str, number: &str, count: &str) {
+pub(super) fn replace_slot(text: &mut String, slot: &str, replacement: &str) {
+    if text.contains(slot) {
+        *text = text.replace(slot, replacement);
+    }
+}
+
+fn resolve_visual(visual: &mut Visual, source: &str, slot: &str, replacement: &str) {
     match visual {
         Visual::RichText { runs, .. } => {
             for run in runs {
-                resolve_text(&mut run.text, number, count);
+                replace_slot(&mut run.text, slot, replacement);
             }
         }
         Visual::TextLayout { layout, visual } => {
             if let Some(breaks) = &mut layout.line_breaks {
-                remap_offsets(breaks, source, number, count);
+                remap_offsets(breaks, source, slot, replacement);
             }
             if let Some((offset, _)) = &mut layout.fill_character {
-                remap_offsets(std::slice::from_mut(offset), source, number, count);
+                remap_offsets(std::slice::from_mut(offset), source, slot, replacement);
             }
-            resolve_visual(visual, source, number, count);
+            resolve_visual(visual, source, slot, replacement);
         }
         Visual::Layer { visual, .. }
         | Visual::Effect { visual, .. }
         | Visual::AdvancedEffect { visual, .. }
         | Visual::TextEffects { visual, .. }
-        | Visual::StrokeStyle { visual, .. } => resolve_visual(visual, source, number, count),
+        | Visual::StrokeStyle { visual, .. } => resolve_visual(visual, source, slot, replacement),
         _ => {}
     }
 }
 
-// Line starts and fill characters address the displayed text in UTF-16 code units.
-fn remap_offsets(offsets: &mut [u32], source: &str, number: &str, count: &str) {
-    if offsets.is_empty()
-        || !(source.contains(PAGE_NUMBER_SLOT) || source.contains(PAGE_COUNT_SLOT))
-    {
+// Field markers occupy one UTF-16 code unit. Offsets refer to the pre-replacement text.
+fn remap_offsets(offsets: &mut [u32], source: &str, slot: &str, replacement: &str) {
+    if offsets.is_empty() || !source.contains(slot) {
         return;
     }
-    let number_len = number.encode_utf16().count() as u32;
-    let count_len = count.encode_utf16().count() as u32;
+    let length = replacement.encode_utf16().count() as u32;
+    let marker = slot.encode_utf16().next().unwrap();
     let mut units = source.encode_utf16();
     let mut original = 0;
-    let mut resolved = 0u32;
+    let mut resolved = 0;
     for offset in offsets {
         for unit in units.by_ref().take((*offset - original) as usize) {
-            resolved += match unit {
-                0xFFFE => number_len,
-                0xFFFF => count_len,
-                _ => 1,
-            };
+            resolved += if unit == marker { length } else { 1 };
         }
         original = *offset;
         *offset = resolved;
@@ -142,7 +130,8 @@ fn page_fields_keep_literal_glyphs_runs_and_utf16_line_starts() {
             }),
         },
     };
-    resolve_object(&mut object, "xiv", "31");
+    resolve_object_slot(&mut object, PAGE_NUMBER_SLOT, "xiv");
+    resolve_object_slot(&mut object, PAGE_COUNT_SLOT, "31");
     assert_eq!(object.text.as_deref(), Some("🖋\u{E000}xiv/31\u{E001}"));
     let Visual::TextLayout { layout, visual } = object.visual else {
         panic!()

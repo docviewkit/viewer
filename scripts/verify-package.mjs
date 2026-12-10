@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { validateBundledFonts } from "./prepare-release.mjs";
+import { validateBundledFonts, validateFormatPackFiles } from "./prepare-release.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const packageSizeBudget = Object.freeze({
@@ -32,7 +32,9 @@ try {
   });
   const [packed] = JSON.parse(output);
   const files = packed.files.map(({ path }) => path);
-  await validateBundledFonts(resolve(root, "dist"), files.filter((path) => path.startsWith("dist/")).map((path) => path.slice(5)));
+  const runtimeFiles = files.filter(path => path.startsWith("dist/")).map(path => path.slice(5));
+  await validateFormatPackFiles(runtimeFiles);
+  await validateBundledFonts(resolve(root, "dist"), runtimeFiles);
   const excludedRuntimeFiles = new Set([
     "dist/image-codecs.js", "dist/image-codecs.d.ts",
     "dist/metafile-safety.js", "dist/metafile-safety.d.ts",
@@ -53,9 +55,7 @@ try {
     "dist/worker.js",
     "dist/office-viewer-core.wasm",
     "dist/office-viewer-calc.wasm",
-    "dist/office-viewer-xps.wasm",
     "dist/xps-formats.js",
-    "dist/office-viewer-ofd.wasm",
     "dist/ofd-formats.js",
     "dist/THIRD_PARTY_NOTICES.md",
     "dist/third-party-licenses/mtx-decompressor-1.6.0-modified.mjs",

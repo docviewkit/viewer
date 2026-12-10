@@ -28,6 +28,15 @@ use super::{excel_serial_date, excel_serial_from_date, local_name};
 
 const EMU_PER_CSS_PIXEL: f32 = 9_525.0;
 
+#[cfg(feature = "native-formats")]
+pub(super) fn drawingml_vertical_align(anchor: &str) -> TextVerticalAlign {
+    match anchor {
+        "ctr" => TextVerticalAlign::Center,
+        "b" => TextVerticalAlign::Bottom,
+        _ => TextVerticalAlign::Top,
+    }
+}
+
 pub(super) fn drawingml_text_wrap(
     attributes: &[XmlAttribute<'_>],
     part: &str,

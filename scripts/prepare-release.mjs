@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -42,6 +43,15 @@ const bundledFontFamilies = [
   ["Caladea", "1.002", "Apache-2.0", 64 * 1024, "6f1041c12f758ed86d804acbcb54ad822d053fa15520184c28c3b8eabb8f66f6"],
 ];
 const bundledFontVariants = ["Regular", "Bold", "Italic", "BoldItalic"];
+
+export async function validateFormatPackFiles(files) {
+  const { extendedFormatPack } = await import("../dist/extended-formats.js");
+  for (const candidate of ["odf", "iwork", "legacy-office", "wps", "pdf", "xps", "ofd"]) {
+    const url = await extendedFormatPack.load(candidate);
+    const name = relative(resolve(root, "dist"), fileURLToPath(url)).split(sep).join("/");
+    if (!files.includes(name)) throw new Error(`Package is missing format pack: ${name}`);
+  }
+}
 
 export async function validateBundledFonts(directory = resolve(root, "dist"), files) {
   const inventory = (files ?? await readdir(directory, { recursive: true })).map((name) => name.replaceAll("\\", "/"));
@@ -218,6 +228,7 @@ async function copyFreeRuntime(target) {
   }
   await cp(resolve(dist, "THIRD_PARTY_NOTICES.md"), resolve(target, "THIRD_PARTY_NOTICES.md"));
   for (const entry of ["LICENSE", "NOTICE"]) await cp(resolve(root, entry), resolve(target, entry));
+  await validateFormatPackFiles(await readdir(target));
   await validateBundledFonts(target);
 }
 
