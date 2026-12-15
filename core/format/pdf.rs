@@ -57,6 +57,7 @@ const PDF_RASTER_MAGIC: &[u8; 8] = b"OVPDFR01";
 
 pub(crate) type ObjectId = (u32, u16);
 type PdfDict = BTreeMap<String, PdfValue>;
+type GlyphOutlines = BTreeMap<u32, Vec<PathCommand>>;
 
 #[derive(Clone, Debug)]
 enum PdfValue {
@@ -1851,6 +1852,7 @@ struct GraphicsState {
     line_dash: Vec<f32>,
     font_name: String,
     font_size: f32,
+    text_uses_type3: bool,
     text_matrix: Matrix,
     line_matrix: Matrix,
     char_spacing: f32,
@@ -1911,6 +1913,7 @@ impl GraphicsState {
             line_dash: Vec::new(),
             font_name: String::new(),
             font_size: 12.0,
+            text_uses_type3: false,
             text_matrix: Matrix::IDENTITY,
             line_matrix: Matrix::IDENTITY,
             char_spacing: 0.0,
@@ -1959,8 +1962,11 @@ struct FontInfo {
     browser_contextual_source_glyphs: bool,
     browser_scale_to_pdf_advance: bool,
     browser_position_glyphs: bool,
+    embedded_simple_truetype: bool,
     vertical_origin_y: f32,
-    source_glyph_outlines: BTreeMap<u32, Vec<PathCommand>>,
+    source_glyph_outlines: GlyphOutlines,
+    #[cfg(feature = "pdf-formats")]
+    mixed_text_outlines: std::cell::OnceCell<GlyphOutlines>,
     type3_font_matrix: Option<Matrix>,
     type3_char_procs: BTreeMap<u32, ObjectId>,
 }
@@ -5159,10 +5165,11 @@ fn interpret_content(
                         });
                     }
                     "BT" => {
+                        state.text_uses_type3 = false;
                         state.text_matrix = Matrix::IDENTITY;
                         state.line_matrix = Matrix::IDENTITY;
                     }
-                    "ET" => {}
+                    "ET" => state.text_uses_type3 = false,
                     "Tf" => {
                         if operands.len() >= 2
                             && let PdfValue::Name(name) = &operands[operands.len() - 2]
@@ -8850,14 +8857,42 @@ fn show_text_decoded(
     } else {
         advance
     };
-    let source_outlines = !font.source_glyph_outlines.is_empty()
+    let mixed_truetype = state.text_uses_type3 && font.embedded_simple_truetype && !font.vertical;
+    let outlines = &font.source_glyph_outlines;
+    // Match Type3 ink when a text object switches to individually positioned
+    // TrueType glyphs. Canvas font smoothing otherwise changes their weight.
+    // Keep the browser font for missing outlines, runs and non-solid paints.
+    #[cfg(feature = "pdf-formats")]
+    let outlines = if mixed_truetype
+        && glyphs.len() == 1
+        && font.to_unicode.get(encoded) == Some(&visual_text)
+        && !visual_text.trim().is_empty()
+        && state.text_render_mode == 0
+        && state.fill_pattern.is_none()
+    {
+        font.mixed_text_outlines.get_or_init(|| {
+            simple_truetype_outlines(resources, &state.font_name, context, &font)
+                .unwrap_or_default()
+        })
+    } else {
+        outlines
+    };
+    let source_outlines = !outlines.is_empty()
         && state.text_render_mode != 7
         && glyphs
             .iter()
-            .any(|glyph| font.source_glyph_outlines.contains_key(&glyph.code));
+            .any(|glyph| outlines.contains_key(&glyph.code));
     if source_outlines {
         if !matches!(state.text_render_mode, 3 | 7) {
-            paint_source_glyph_outlines(&glyphs, &font, state, context, source_object, offset)?;
+            paint_source_glyph_outlines(
+                &glyphs,
+                &font,
+                outlines,
+                state,
+                context,
+                source_object,
+                offset,
+            )?;
         }
         if matches!(state.text_render_mode, 4..=7) {
             if state.clips.len() >= MAX_CLIP_DEPTH {
@@ -8872,6 +8907,7 @@ fn show_text_decoded(
         }
     } else if let Some(font_matrix) = font.type3_font_matrix {
         if !visual_text.is_empty() && !matches!(state.text_render_mode, 3 | 7) {
+            state.text_uses_type3 = true;
             paint_type3_glyphs(
                 &glyphs,
                 &font,
@@ -9059,6 +9095,10 @@ fn show_text_decoded(
                     font.vertical_origin_y / 1000.0 * font_size + 1.0
                 } else if let Some(ascent) = font.browser_ascent {
                     ascent.min(1_000.0) / 1000.0 * font_size
+                } else if mixed_truetype {
+                    // Undo the line box's center offset to recover the text matrix
+                    // origin, including any padding from the one-em minimum.
+                    line_height / 2.0 + (ascent + descent) / 2_000.0 * font_size
                 } else {
                     ascent / 1000.0 * font_size + 1.0
                 },
@@ -9262,6 +9302,7 @@ fn type3_glyph_uses_inherited_color(bytes: &[u8], limits: Limits) -> bool {
 fn paint_source_glyph_outlines(
     glyphs: &[DecodedGlyph],
     font: &FontInfo,
+    outlines: &GlyphOutlines,
     state: &GraphicsState,
     context: &mut PageContext<'_>,
     source_object: u32,
@@ -9283,7 +9324,7 @@ fn paint_source_glyph_outlines(
                 0.0
             })
             * state.horizontal_scale;
-        let Some(commands) = font.source_glyph_outlines.get(&glyph.code) else {
+        let Some(commands) = outlines.get(&glyph.code) else {
             context.warning(
                 "source-glyph-outline",
                 "PDF_SOURCE_GLYPH_OMITTED: an embedded source glyph outline could not be resolved",
@@ -9618,7 +9659,27 @@ impl OutlinePen for PdfGlyphOutlinePen {
 }
 
 #[cfg(feature = "pdf-formats")]
-fn source_glyph_outlines(font_bytes: &[u8], info: &FontInfo) -> BTreeMap<u32, Vec<PathCommand>> {
+fn simple_truetype_outlines(
+    resources: Option<&PdfValue>,
+    name: &str,
+    context: &PageContext<'_>,
+    info: &FontInfo,
+) -> Option<GlyphOutlines> {
+    let store = context.store;
+    let (_, value) = resource_entry(resources, "Font", name, store)?;
+    let root = store.dict(value)?;
+    let descriptor = pdf_font_descriptor(store, root)?;
+    let (stream, _) = pdf_embedded_font_program(store, root, root, descriptor)?;
+    let bytes = decode_stream(stream, store, context.limits).ok()?;
+    if bytes.len() > context.limits.max_font_bytes {
+        return None;
+    }
+    let patched = mapped_simple_truetype(&bytes, info, store, root, descriptor)?;
+    (patched.len() <= context.limits.max_font_bytes).then(|| source_glyph_outlines(&patched, info))
+}
+
+#[cfg(feature = "pdf-formats")]
+fn source_glyph_outlines(font_bytes: &[u8], info: &FontInfo) -> GlyphOutlines {
     let Ok(font) = FontRef::new(font_bytes) else {
         return BTreeMap::new();
     };
@@ -9629,6 +9690,12 @@ fn source_glyph_outlines(font_bytes: &[u8], info: &FontInfo) -> BTreeMap<u32, Ve
     let charmap = font.charmap();
     let outlines = font.outline_glyphs();
     let mut result = BTreeMap::new();
+    // Optional TrueType outlines share a single path budget for the whole face.
+    let mut remaining = if info.embedded_simple_truetype {
+        MAX_PATH_COMMANDS
+    } else {
+        usize::MAX
+    };
     for code in u8::MIN..=u8::MAX {
         let codepoint = if info.browser_source_glyph_font {
             Some(PDF_SIMPLE_GLYPH_PUA_START + u32::from(code))
@@ -9661,6 +9728,10 @@ fn source_glyph_outlines(font_bytes: &[u8], info: &FontInfo) -> BTreeMap<u32, Ve
             && !pen.commands.is_empty()
             && pen.commands.len() <= MAX_PATH_COMMANDS
         {
+            if pen.commands.len() > remaining {
+                break;
+            }
+            remaining -= pen.commands.len();
             result.insert(u32::from(code), pen.commands);
         }
     }
@@ -11980,6 +12051,8 @@ fn font_info(
             && !browser_metric_compatible_system_font
             && !matches!(info.family.as_str(), "serif" | "sans-serif" | "monospace"));
     info.browser_scale_to_pdf_advance = embedded_font_container.is_some();
+    info.embedded_simple_truetype =
+        subtype == Some("TrueType") && embedded_font_container == Some(1);
     if let Some(descriptor) = descriptor {
         info.browser_low_resolution_supersample = matches!(embedded_font_container, Some(4))
             || (dict_name(dict, "Subtype") == Some("Type0")
@@ -12144,8 +12217,7 @@ fn font_info(
     {
         info.browser_cid_font = false;
     }
-    info.browser_source_glyph_font |= dict_name(dict, "Subtype") == Some("TrueType")
-        && embedded_font_container == Some(1)
+    info.browser_source_glyph_font |= info.embedded_simple_truetype
         && info
             .to_unicode
             .values()
@@ -12935,26 +13007,7 @@ fn extract_pdf_fonts(
             };
             bytes = wrapped;
         } else if dict_name(root, "Subtype") == Some("TrueType") {
-            let latin_encoding = root
-                .get("Encoding")
-                .and_then(|value| store.resolve(value))
-                .is_some_and(|value| {
-                    matches!(
-                        value,
-                        PdfValue::Name(name)
-                            if matches!(name.as_str(), "WinAnsiEncoding" | "MacRomanEncoding")
-                    )
-                });
-            if let Some(patched) = patch_simple_truetype_cmap(
-                &bytes,
-                &info,
-                &simple_font_encoding(store, root),
-                descriptor
-                    .get("Flags")
-                    .and_then(number_usize)
-                    .is_some_and(|flags| flags & 4 != 0)
-                    && !latin_encoding,
-            ) {
+            if let Some(patched) = mapped_simple_truetype(&bytes, &info, store, root, descriptor) {
                 bytes = patched;
             }
         }
@@ -13616,6 +13669,28 @@ fn patch_cid_truetype_advances(
             .clamp(0.0, f32::from(u16::MAX)) as u16;
         let _ = set_u16(hmtx, gid * 4, advance);
     }
+}
+
+fn mapped_simple_truetype(
+    bytes: &[u8],
+    info: &FontInfo,
+    store: &ObjectStore,
+    root: &PdfDict,
+    descriptor: &PdfDict,
+) -> Option<Vec<u8>> {
+    let latin_encoding = root
+        .get("Encoding")
+        .and_then(|value| store.resolve(value))
+        .is_some_and(|value| {
+            matches!(value, PdfValue::Name(name)
+                if matches!(name.as_str(), "WinAnsiEncoding" | "MacRomanEncoding"))
+        });
+    let symbolic = descriptor
+        .get("Flags")
+        .and_then(number_usize)
+        .is_some_and(|flags| flags & 4 != 0)
+        && !latin_encoding;
+    patch_simple_truetype_cmap(bytes, info, &simple_font_encoding(store, root), symbolic)
 }
 
 fn patch_simple_truetype_cmap(
@@ -24188,6 +24263,84 @@ trailer << /Root 1 0 R >>
             panic!("PDF text must carry explicit layout semantics");
         };
         assert!(!layout.text_scale_to_fit);
+    }
+
+    #[cfg(feature = "pdf-formats")]
+    #[test]
+    fn aligns_embedded_truetype_with_type3_ink_and_retains_browser_fallback() {
+        let font = include_bytes!("../../third_party/caladea/Caladea-Regular.ttf");
+        let mut pdf = format!(
+            "%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /P 5 0 R /T 7 0 R >> >> /Contents 4 0 R >> endobj
+4 0 obj << >> stream
+BT 10 80 Td /P 10 Tf (0) Tj /T 10 Tf (9) Tj (8) Tj (99) Tj ET
+BT 10 50 Td /T 10 Tf (9) Tj ET
+endstream endobj
+5 0 obj << /Type /Font /Subtype /Type3 /FontBBox [0 0 500 700] /FontMatrix [.001 0 0 .001 0 0] /CharProcs << /zero 6 0 R >> /Encoding << /Differences [48 /zero] >> /FirstChar 48 /LastChar 48 /Widths [500] >> endobj
+6 0 obj << >> stream
+0 0 500 700 re f
+endstream endobj
+7 0 obj << /Type /Font /Subtype /TrueType /BaseFont /Caladea /FirstChar 56 /LastChar 57 /Widths [500 500] /FontDescriptor 8 0 R /ToUnicode 9 0 R >> endobj
+8 0 obj << /Type /FontDescriptor /FontName /Caladea /Flags 4 /Ascent 860 /Descent -140 /FontFile2 10 0 R >> endobj
+9 0 obj << >> stream
+1 beginbfchar <39> <0039> endbfchar
+endstream endobj
+10 0 obj << /Length {} >> stream
+",
+            font.len()
+        ).into_bytes();
+        pdf.extend_from_slice(font);
+        pdf.extend_from_slice(
+            b"
+endstream endobj
+trailer << /Root 1 0 R >>
+%%EOF",
+        );
+        let doc = detect_and_parse(&pdf, Limits::default()).unwrap().unwrap();
+        let text = pdf_text_objects(&doc);
+        let layouts: Vec<_> = text
+            .iter()
+            .map(|o| super::pdf_text_layout(&o.visual).unwrap())
+            .collect();
+        // Only the mapped, individually positioned glyph uses an outline. A missing
+        // map, multi-glyph run and subsequent text object still use the font.
+        assert!(
+            text.iter()
+                .map(|o| o.text.as_deref().unwrap())
+                .eq(["0", "9", "8", "99", "9"])
+        );
+        assert!(
+            layouts
+                .iter()
+                .map(|l| l.text_fill)
+                .eq([false, false, true, true, true])
+        );
+        assert_eq!(doc.embedded_fonts.len(), 1);
+        let shapes: Vec<_> = doc
+            .objects
+            .iter()
+            .filter(|o| o.kind == ObjectKind::Shape)
+            .collect();
+        assert_eq!(shapes.len(), 2);
+        let origin = shapes[0].bounds.y + shapes[0].bounds.height;
+        for (glyph, layout) in text[1..4].iter().zip(&layouts[1..4]) {
+            let baseline = glyph.bounds.y + layout.text_baseline;
+            assert!((baseline - origin).abs() < 0.01, "{baseline} != {origin}");
+        }
+        let limits = Limits {
+            max_font_bytes: 1,
+            ..Limits::default()
+        };
+        let limited = detect_and_parse(&pdf, limits).unwrap().unwrap();
+        let fallback = pdf_text_objects(&limited);
+        assert_eq!(fallback[1].text.as_deref(), Some("9"));
+        assert!(
+            super::pdf_text_layout(&fallback[1].visual)
+                .unwrap()
+                .text_fill
+        );
     }
 
     #[test]
