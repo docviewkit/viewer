@@ -4388,6 +4388,7 @@ fn pdf_link_action(dict: &PdfDict, context: &PageContext<'_>) -> Option<PptxActi
             Some("URI") => {
                 let target = action
                     .get("URI")
+                    .and_then(|value| context.store.resolve(value))
                     .and_then(pdf_string)
                     .map(|bytes| String::from_utf8_lossy(bytes).into_owned())?;
                 return Some(PptxAction {

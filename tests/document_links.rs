@@ -56,3 +56,13 @@ fn table_link_is_limited_to_the_first_run() {
         if metadata.click_action.as_ref().and_then(|link| link.target.as_deref()) == Some("https://example.com/docs")
     )));
 }
+
+#[test]
+fn quartz_links_use_indirect_strings_and_destinations() {
+    let document = detect_and_parse(include_bytes!("fixtures/document-links.pdf"), Limits::default()).unwrap().unwrap();
+    for target in ["https://example.com/docs", "1"] {
+        assert!(document.objects.iter().any(|object| matches!(&object.source.locator,
+            SourceLocator::Pdf { action: Some(link), .. } if link.target.as_deref() == Some(target)
+        )), "missing {target}");
+    }
+}
