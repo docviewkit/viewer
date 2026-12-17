@@ -4852,6 +4852,8 @@ fn parse_worksheet(
     let bytes = package.required_part(part)?;
     let mut print_settings = PrintSettingsParser::new(print_area.map(str::to_owned));
     let mut depth = 0_usize;
+    let mut links = HashMap::new();
+    let mut external_links = None;
     let mut dimension = None;
     let mut current_cell = None;
     let mut cells = Vec::new();
@@ -4890,6 +4892,31 @@ fn parse_worksheet(
                 empty,
             } => {
                 let local = local_name(name);
+                if local == "hyperlink" && depth == 2 && links.len() < package.limits().max_relationship_edges
+                    && let Some(range) = optional_attribute(&attributes, "ref", part)?.and_then(|value| parse_dimension(&value, part).ok())
+                {
+                    let location = optional_attribute(&attributes, "location", part)?;
+                    let action = if let Ok(id) = relationship_id(&attributes, part) {
+                        let targets = external_links.get_or_insert_with(|| {
+                            package.relationships(Some(part)).unwrap_or_default().into_iter()
+                                .filter(|rel| rel.external && rel.type_uri.ends_with("/hyperlink"))
+                                .map(|rel| (rel.id, rel.target)).collect::<HashMap<_, _>>()
+                        });
+                        targets.get(&id).and_then(|target| {
+                            if let Some(location) = location.filter(|value| !value.is_empty()) {
+                                super::cell_link(&format!("{target}#{location}"))
+                            } else {
+                                super::cell_link(target)
+                            }
+                        })
+                    } else {
+                        location.and_then(|value| super::cell_link(&format!("#{}", value.trim_start_matches('#'))))
+                    };
+                    if let Some(action) = action {
+                        // A merged cell is emitted only at the top left of its range.
+                        links.insert((range.start_column, range.start_row), action);
+                    }
+                }
                 if local == "tabColor" && depth == 2 {
                     tab_color = worksheet_tab_color(&attributes, &styles.theme_colors, part, &mut state.diagnostics);
                 }
@@ -5830,8 +5857,12 @@ fn parse_worksheet(
             };
             trailing_text_extent = trailing_text_extent.max(right);
         }
+        let action = links
+            .remove(&(cell.address.column, cell.address.row))
+            .or_else(|| super::formula_cell_link(&cell.formula));
         push_cell(
             cell,
+            action,
             bounds,
             (((bounds.width - icon_inset).max(0.0) / maximum_digit_width).floor() as usize)
                 .clamp(1, 11),
@@ -5950,6 +5981,7 @@ fn parse_worksheet(
                         part: part.to_owned(),
                         mapping: MappingQuality::Exact,
                         locator: SourceLocator::Xlsx {
+                            action: None,
                             kind: "drawing",
                             sheet_name: sheet_name.to_owned(),
                             address: None,
@@ -7622,6 +7654,7 @@ fn push_worksheet_image(
             part: source_part.to_owned(),
             mapping: MappingQuality::Exact,
             locator: SourceLocator::Xlsx {
+                action: None,
                 kind: "drawing",
                 sheet_name: sheet_name.to_owned(),
                 address: None,
@@ -8404,6 +8437,7 @@ fn xlsx_drawing_source(part: &str, sheet_name: &str, drawing_id: u32) -> SourceR
         part: part.to_owned(),
         mapping: MappingQuality::Derived,
         locator: SourceLocator::Xlsx {
+            action: None,
             kind: "drawing",
             sheet_name: sheet_name.to_owned(),
             address: None,
@@ -9214,6 +9248,7 @@ fn push_sparkline_shape(
             part: part.to_owned(),
             mapping: MappingQuality::Exact,
             locator: SourceLocator::Xlsx {
+                action: None,
                 kind: "cell",
                 sheet_name: sheet_name.to_owned(),
                 address: Some(target.canonical.clone()),
@@ -9558,6 +9593,7 @@ fn push_conditional_object(
             part: part.to_owned(),
             mapping: MappingQuality::Derived,
             locator: SourceLocator::Xlsx {
+                action: None,
                 kind: source_kind,
                 sheet_name: sheet_name.to_owned(),
                 address: Some(address.canonical.clone()),
@@ -9802,6 +9838,7 @@ fn cell_text_runs(
 #[allow(clippy::too_many_arguments)]
 fn push_cell(
     cell: CellState,
+    action: Option<crate::model::PptxAction>,
     bounds: Rect,
     general_width: usize,
     part: &str,
@@ -10012,6 +10049,7 @@ fn push_cell(
                     part: part.to_owned(),
                     mapping: MappingQuality::Exact,
                     locator: SourceLocator::Xlsx {
+                        action: None,
                         kind: "cell",
                         sheet_name: sheet_name.to_owned(),
                         address: Some(cell.address.canonical.clone()),
@@ -10073,6 +10111,7 @@ fn push_cell(
             part: part.to_owned(),
             mapping: MappingQuality::Exact,
             locator: SourceLocator::Xlsx {
+                action,
                 kind: "cell",
                 sheet_name: sheet_name.to_owned(),
                 address: Some(cell.address.canonical),
@@ -11212,6 +11251,43 @@ mod tests {
         ObjectKind, Paint, Rect, SheetOrientation, SheetViewMode, SourceLocator, TextAlign, Visual,
     };
     use crate::package::Package;
+
+    #[test]
+    fn real_xlsx_cell_links_survive_scene_encoding() {
+        let package = Package::open(
+            include_bytes!("../../tests/fixtures/cell-links.xlsx"),
+            Limits::default(),
+        )
+        .unwrap();
+        let content_types = ContentTypes::default();
+        for document in [
+            super::parse(&package, "xl/workbook.xml", &content_types, None).unwrap(),
+            parse_unit(&package, "xl/workbook.xml", &content_types, 0, None).unwrap(),
+            parse_unit_region(&package, "xl/workbook.xml", &content_types, 0, 10, 10, None)
+                .unwrap(),
+        ] {
+            let actions: Vec<_> = document
+                .objects
+                .iter()
+                .filter_map(|object| match &object.source.locator {
+                    crate::model::SourceLocator::Xlsx { action, .. } => action.as_ref(),
+                    _ => None,
+                })
+                .collect();
+            let scene = crate::protocol::encode(&document).unwrap();
+            assert!(scene.windows(11).any(|w| w == b"clickTarget"));
+            assert_eq!(
+                actions[0].target.as_deref(),
+                Some("https://example.org/guide")
+            );
+            assert_eq!(actions[1].action.as_deref(), Some("cell"));
+            assert_eq!(actions[1].target.as_deref(), Some("Last Page!B2"));
+            assert_eq!(
+                actions[2].target.as_deref(),
+                Some("https://example.org/help")
+            );
+        }
+    }
 
     #[test]
     fn real_dialogsheet_does_not_block_worksheets() {

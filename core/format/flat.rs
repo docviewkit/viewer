@@ -12,6 +12,7 @@ use crate::model::{
 };
 
 use super::{
+    page_fields,
     presentation_image::{
         OfficeImageError, office_image_media_type_from_mime, reserve_materialized_image_bytes,
     },
@@ -129,6 +130,8 @@ struct RtfState {
     color_index: usize,
     unicode_skip: usize,
     pending_ignorable: bool,
+    link: Option<String>,
+    result_start: Option<(u32, u32)>,
     list_label: bool,
     paragraph: RtfParagraphStyle,
 }
@@ -147,6 +150,8 @@ impl Default for RtfState {
             color_index: 0,
             unicode_skip: 1,
             pending_ignorable: false,
+            link: None,
+            result_start: None,
             list_label: false,
             paragraph: RtfParagraphStyle::default(),
         }
@@ -256,6 +261,8 @@ struct RtfParser<'a> {
     state: RtfState,
     stack: Vec<RtfState>,
     group_offsets: Vec<usize>,
+    links: HashMap<u32, Vec<page_fields::TextLink>>,
+    bookmarks: HashMap<String, u32>,
     paragraphs: Vec<RichTextBlock>,
     current: RichTextBlock,
     footnotes: Vec<RichTextBlock>,
@@ -297,6 +304,8 @@ pub(super) fn parse_rtf(
         state: RtfState::default(),
         stack: Vec::new(),
         group_offsets: Vec::new(),
+        links: HashMap::new(),
+        bookmarks: HashMap::new(),
         paragraphs: Vec::new(),
         current: RichTextBlock::default(),
         footnotes: Vec::new(),
@@ -344,14 +353,21 @@ impl RtfParser<'_> {
         }
         self.flush_pending_surrogate()?;
         self.flush_paragraph(false)?;
-        layout_rtf(
+        let mut document = layout_rtf(
             self.paragraphs,
             self.footnotes,
             self.diagnostics,
             self.page,
             self.limits,
             font_metrics,
-        )
+        )?;
+        page_fields::resolve_text_links(&mut document.objects, &self.bookmarks, &self.links, self.limits.max_document_objects, |object| {
+            match &object.source.locator {
+                SourceLocator::Flat { kind: "paragraph", index, .. } => *index,
+                _ => None,
+            }
+        });
+        Ok(document)
     }
 
     fn start_group(&mut self) -> Result<(), Diagnostic> {
@@ -395,6 +411,16 @@ impl RtfParser<'_> {
                 current.text.push_str(&label.text);
                 current.runs.extend(label.runs);
                 current.has_list_label = true;
+            }
+        }
+        if previous.result_start.is_none()
+            && let Some((index, start)) = self.state.result_start
+            && index as usize == self.paragraphs.len()
+            && let Some(target) = self.state.link.take()
+        {
+            let end = self.current.text.chars().count() as u32;
+            if start < end {
+                self.links.entry(index).or_default().push(page_fields::TextLink { target, start, end });
             }
         }
         self.group_offsets.pop();
@@ -502,6 +528,31 @@ impl RtfParser<'_> {
         parameter: Option<i32>,
         control_offset: usize,
     ) -> Result<(), Diagnostic> {
+        if self.state.destination == RtfDestination::Visible {
+            match word {
+                "field" => self.state.link = None,
+                "fldinst" | "bkmkstart" => {
+                    // Read only a bounded, simple instruction. Complex groups are still skipped
+                    // by the regular RTF parser and never executed or fetched.
+                    let remaining = &self.bytes[self.position..];
+                    let prefix = &remaining[..remaining.len().min(4096)];
+                    if let Some(end) = prefix.iter().position(|b| matches!(b, b'{' | b'}'))
+                        && prefix[end] == b'}'
+                        && let Ok(raw) = std::str::from_utf8(&prefix[..end])
+                    {
+                        if word == "bkmkstart" {
+                            self.bookmarks.insert(raw.trim().to_owned(), self.paragraphs.len() as u32);
+                        } else if let Some(field) = self.stack.last_mut() {
+                            field.link = page_fields::hyperlink_field(&raw.replace("\\\\", "\\"));
+                        }
+                    }
+                }
+                "fldrslt" if self.state.link.is_some() => {
+                    self.state.result_start = Some((self.paragraphs.len() as u32, self.current.text.chars().count() as u32));
+                }
+                _ => {}
+            }
+        }
         if self.state.pending_ignorable {
             self.state.pending_ignorable = false;
             self.state.destination = RtfDestination::Skip;
@@ -533,7 +584,7 @@ impl RtfParser<'_> {
             }
             "stylesheet" | "info" | "filetbl" | "listtable" | "listoverridetable" | "generator"
             | "xmlnstbl" | "datastore" | "themedata" | "colorschememapping" | "latentstyles"
-            | "fldinst" => {
+            | "fldinst" | "bkmkstart" | "bkmkend" => {
                 self.state.destination = RtfDestination::Skip;
                 return Ok(());
             }
@@ -1638,6 +1689,7 @@ fn layout_rtf(
                         part: "input.rtf".to_owned(),
                         mapping: MappingQuality::Exact,
                         locator: SourceLocator::Flat {
+                            action: None,
                             kind: "paragraph",
                             index: Some(paragraph_index),
                             row: Some(table_row_index),
@@ -1702,6 +1754,7 @@ fn layout_rtf(
                     part: "input.rtf".to_owned(),
                     mapping: MappingQuality::Exact,
                     locator: SourceLocator::Flat {
+                        action: None,
                         kind: "picture",
                         index: Some(picture_index),
                         row: None,
@@ -1754,6 +1807,7 @@ fn layout_rtf(
                 part: "input.rtf".to_owned(),
                 mapping: MappingQuality::Exact,
                 locator: SourceLocator::Flat {
+                    action: None,
                     kind: "paragraph",
                     index: Some(paragraph_index),
                     row: None,
@@ -1864,6 +1918,7 @@ fn layout_rtf(
                     part: "input.rtf".to_owned(),
                     mapping: MappingQuality::Exact,
                     locator: SourceLocator::Flat {
+                        action: None,
                         kind: "paragraph",
                         index: u32::try_from(footnote_index).ok(),
                         row: None,
@@ -2254,6 +2309,7 @@ fn parse_csv(rows: Vec<Vec<String>>, limits: Limits) -> Result<Document, Diagnos
                     part: "input.csv".to_owned(),
                     mapping: MappingQuality::Exact,
                     locator: SourceLocator::Flat {
+                        action: None,
                         kind: "cell",
                         index: None,
                         row: Some(row_index),
@@ -2483,6 +2539,22 @@ mod tests {
                 "native marker anchor"
             );
         }
+    }
+
+    #[test]
+    fn rtf_hyperlinks_preserve_field_results_and_bookmarks() {
+        let bytes = br#"{\rtf1 Before {\field{\*\fldinst HYPERLINK "https://example.org/test"}{\fldrslt Web}} after\par
+{\field{\*\fldinst HYPERLINK \\l "chapter"}{\fldrslt Jump}}\par
+{\*\bkmkstart chapter}Target{\*\bkmkend chapter}\par}"#;
+        let document = parse_rtf(bytes, Limits::default(), &FontMetricTable::default()).unwrap();
+        assert!(document.objects.iter().any(|o| matches!(&o.source.locator,
+            SourceLocator::Flat { text_range: Some((7, 10)), action: Some(a), .. }
+                if a.target.as_deref() == Some("https://example.org/test")
+        )));
+        assert!(document.objects.iter().any(|o| matches!(&o.source.locator,
+            SourceLocator::Flat { action: Some(a), .. }
+                if a.action.as_deref() == Some("reveal") && a.target.as_deref() == Some("rtf:paragraph:2")
+        )));
     }
 
     #[test]

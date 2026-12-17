@@ -375,6 +375,33 @@ fn add_action_fields(
     Ok(())
 }
 
+fn push_click<'a>(fields: &mut Vec<Field<'a>>, action: &'a Option<PptxAction>) {
+    if let Some(action) = action {
+        push_action_fields(
+            fields,
+            action,
+            "clickKind",
+            "clickAction",
+            "clickTarget",
+            "clickTooltip",
+        );
+    }
+}
+
+fn add_click(total: &mut usize, action: &Option<PptxAction>) -> Result<(), ProtocolError> {
+    if let Some(action) = action {
+        add_action_fields(
+            total,
+            action,
+            "clickKind",
+            "clickAction",
+            "clickTarget",
+            "clickTooltip",
+        )?;
+    }
+    Ok(())
+}
+
 fn write_source(writer: &mut Writer, locator: &SourceLocator) -> Result<(), ProtocolError> {
     match locator {
         SourceLocator::PptxShape {
@@ -427,6 +454,8 @@ fn write_source(writer: &mut Writer, locator: &SourceLocator) -> Result<(), Prot
             write_fields(writer, &fields)
         }
         SourceLocator::OdpElement {
+            text_range,
+            action,
             element_id,
             path,
             row,
@@ -439,9 +468,15 @@ fn write_source(writer: &mut Writer, locator: &SourceLocator) -> Result<(), Prot
             }
             optional_u32_field(&mut fields, "row", *row);
             optional_u32_field(&mut fields, "column", *column);
+            if let Some((start, end)) = text_range {
+                fields.push(Field::Unsigned("rangeStart", *start));
+                fields.push(Field::Unsigned("rangeEnd", *end));
+            }
+            push_click(&mut fields, action);
             write_fields(writer, &fields)
         }
         SourceLocator::Xlsx {
+            action,
             kind,
             sheet_name,
             address,
@@ -457,9 +492,11 @@ fn write_source(writer: &mut Writer, locator: &SourceLocator) -> Result<(), Prot
                 fields.push(Field::String("formula", formula));
             }
             optional_u32_field(&mut fields, "drawingId", *drawing_id);
+            push_click(&mut fields, action);
             write_fields(writer, &fields)
         }
         SourceLocator::Ods {
+            action,
             kind,
             table_name,
             row,
@@ -477,6 +514,7 @@ fn write_source(writer: &mut Writer, locator: &SourceLocator) -> Result<(), Prot
             if let Some(element_id) = element_id {
                 fields.push(Field::String("elementId", element_id));
             }
+            push_click(&mut fields, action);
             write_fields(writer, &fields)
         }
         SourceLocator::Docx {
@@ -502,19 +540,11 @@ fn write_source(writer: &mut Writer, locator: &SourceLocator) -> Result<(), Prot
                 fields.push(Field::Unsigned("rangeStart", *start));
                 fields.push(Field::Unsigned("rangeEnd", *end));
             }
-            if let Some(action) = action {
-                push_action_fields(
-                    &mut fields,
-                    action,
-                    "clickKind",
-                    "clickAction",
-                    "clickTarget",
-                    "clickTooltip",
-                );
-            }
+            push_click(&mut fields, action);
             write_fields(writer, &fields)
         }
         SourceLocator::Odt {
+            action,
             kind,
             element_id,
             path,
@@ -533,9 +563,11 @@ fn write_source(writer: &mut Writer, locator: &SourceLocator) -> Result<(), Prot
                 fields.push(Field::Unsigned("rangeStart", *start));
                 fields.push(Field::Unsigned("rangeEnd", *end));
             }
+            push_click(&mut fields, action);
             write_fields(writer, &fields)
         }
         SourceLocator::Flat {
+            action,
             kind,
             index,
             row,
@@ -551,9 +583,11 @@ fn write_source(writer: &mut Writer, locator: &SourceLocator) -> Result<(), Prot
                 fields.push(Field::Unsigned("rangeStart", *start));
                 fields.push(Field::Unsigned("rangeEnd", *end));
             }
+            push_click(&mut fields, action);
             write_fields(writer, &fields)
         }
         SourceLocator::Legacy {
+            action,
             kind,
             stream,
             record_offset,
@@ -570,11 +604,22 @@ fn write_source(writer: &mut Writer, locator: &SourceLocator) -> Result<(), Prot
                 fields.push(Field::Unsigned("rangeStart", *start));
                 fields.push(Field::Unsigned("rangeEnd", *end));
             }
+            push_click(&mut fields, action);
             write_fields(writer, &fields)
         }
-        SourceLocator::Iwork { kind, component } => {
+        SourceLocator::Iwork {
+            text_range,
+            action,
+            kind,
+            component,
+        } => {
             writer.string(kind)?;
-            let fields = [Field::String("component", component)];
+            let mut fields = vec![Field::String("component", component)];
+            if let Some((start, end)) = text_range {
+                fields.push(Field::Unsigned("rangeStart", *start));
+                fields.push(Field::Unsigned("rangeEnd", *end));
+            }
+            push_click(&mut fields, action);
             write_fields(writer, &fields)
         }
         SourceLocator::Pdf {
@@ -587,26 +632,19 @@ fn write_source(writer: &mut Writer, locator: &SourceLocator) -> Result<(), Prot
             let mut fields = Vec::new();
             optional_u32_field(&mut fields, "objectNumber", *object_number);
             optional_u32_field(&mut fields, "byteOffset", *byte_offset);
-            if let Some(action) = action {
-                push_action_fields(
-                    &mut fields,
-                    action,
-                    "clickKind",
-                    "clickAction",
-                    "clickTarget",
-                    "clickTooltip",
-                );
-            }
+            push_click(&mut fields, action);
             write_fields(writer, &fields)
         }
-        SourceLocator::Xps { kind, path } => {
+        SourceLocator::Xps { action, kind, path } => {
             writer.string(kind)?;
-            let fields = [Field::String("path", path)];
+            let mut fields = vec![Field::String("path", path)];
+            push_click(&mut fields, action);
             write_fields(writer, &fields)
         }
-        SourceLocator::Ofd { kind, path } => {
+        SourceLocator::Ofd { action, kind, path } => {
             writer.string(kind)?;
-            let fields = [Field::String("path", path)];
+            let mut fields = vec![Field::String("path", path)];
+            push_click(&mut fields, action);
             write_fields(writer, &fields)
         }
     }
@@ -2694,6 +2732,8 @@ fn source_length(locator: &SourceLocator) -> Result<usize, ProtocolError> {
             }
         }
         SourceLocator::OdpElement {
+            text_range,
+            action,
             element_id,
             path,
             row,
@@ -2711,8 +2751,14 @@ fn source_length(locator: &SourceLocator) -> Result<usize, ProtocolError> {
             if column.is_some() {
                 add_unsigned_field(&mut total, "column")?;
             }
+            if text_range.is_some() {
+                add_unsigned_field(&mut total, "rangeStart")?;
+                add_unsigned_field(&mut total, "rangeEnd")?;
+            }
+            add_click(&mut total, action)?;
         }
         SourceLocator::Xlsx {
+            action,
             kind,
             sheet_name,
             address,
@@ -2731,8 +2777,10 @@ fn source_length(locator: &SourceLocator) -> Result<usize, ProtocolError> {
             if drawing_id.is_some() {
                 add_unsigned_field(&mut total, "drawingId")?;
             }
+            add_click(&mut total, action)?;
         }
         SourceLocator::Ods {
+            action,
             kind,
             table_name,
             row,
@@ -2753,6 +2801,7 @@ fn source_length(locator: &SourceLocator) -> Result<usize, ProtocolError> {
             if let Some(element_id) = element_id {
                 add_string_field(&mut total, "elementId", element_id)?;
             }
+            add_click(&mut total, action)?;
         }
         SourceLocator::Docx {
             kind,
@@ -2785,18 +2834,10 @@ fn source_length(locator: &SourceLocator) -> Result<usize, ProtocolError> {
                 add_unsigned_field(&mut total, "rangeStart")?;
                 add_unsigned_field(&mut total, "rangeEnd")?;
             }
-            if let Some(action) = action {
-                add_action_fields(
-                    &mut total,
-                    action,
-                    "clickKind",
-                    "clickAction",
-                    "clickTarget",
-                    "clickTooltip",
-                )?;
-            }
+            add_click(&mut total, action)?;
         }
         SourceLocator::Odt {
+            action,
             kind,
             element_id,
             path,
@@ -2820,8 +2861,10 @@ fn source_length(locator: &SourceLocator) -> Result<usize, ProtocolError> {
                 add_unsigned_field(&mut total, "rangeStart")?;
                 add_unsigned_field(&mut total, "rangeEnd")?;
             }
+            add_click(&mut total, action)?;
         }
         SourceLocator::Flat {
+            action,
             kind,
             index,
             row,
@@ -2843,8 +2886,10 @@ fn source_length(locator: &SourceLocator) -> Result<usize, ProtocolError> {
                 add_unsigned_field(&mut total, "rangeStart")?;
                 add_unsigned_field(&mut total, "rangeEnd")?;
             }
+            add_click(&mut total, action)?;
         }
         SourceLocator::Legacy {
+            action,
             kind,
             stream,
             record_offset,
@@ -2868,11 +2913,22 @@ fn source_length(locator: &SourceLocator) -> Result<usize, ProtocolError> {
                 add_unsigned_field(&mut total, "rangeStart")?;
                 add_unsigned_field(&mut total, "rangeEnd")?;
             }
+            add_click(&mut total, action)?;
         }
-        SourceLocator::Iwork { kind, component } => {
+        SourceLocator::Iwork {
+            text_range,
+            action,
+            kind,
+            component,
+        } => {
             add_length(&mut total, string_length(kind)?)?;
             add_length(&mut total, 1)?;
             add_string_field(&mut total, "component", component)?;
+            if text_range.is_some() {
+                add_unsigned_field(&mut total, "rangeStart")?;
+                add_unsigned_field(&mut total, "rangeEnd")?;
+            }
+            add_click(&mut total, action)?;
         }
         SourceLocator::Pdf {
             kind,
@@ -2888,26 +2944,19 @@ fn source_length(locator: &SourceLocator) -> Result<usize, ProtocolError> {
             if byte_offset.is_some() {
                 add_unsigned_field(&mut total, "byteOffset")?;
             }
-            if let Some(action) = action {
-                add_action_fields(
-                    &mut total,
-                    action,
-                    "clickKind",
-                    "clickAction",
-                    "clickTarget",
-                    "clickTooltip",
-                )?;
-            }
+            add_click(&mut total, action)?;
         }
-        SourceLocator::Xps { kind, path } => {
+        SourceLocator::Xps { action, kind, path } => {
             add_length(&mut total, string_length(kind)?)?;
             add_length(&mut total, 1)?;
             add_string_field(&mut total, "path", path)?;
+            add_click(&mut total, action)?;
         }
-        SourceLocator::Ofd { kind, path } => {
+        SourceLocator::Ofd { action, kind, path } => {
             add_length(&mut total, string_length(kind)?)?;
             add_length(&mut total, 1)?;
             add_string_field(&mut total, "path", path)?;
+            add_click(&mut total, action)?;
         }
     }
     Ok(total)

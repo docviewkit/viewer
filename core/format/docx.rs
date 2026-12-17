@@ -11,7 +11,7 @@ use crate::limits::Limits;
 use crate::model::{
     AffineTransform, BlendMode, Document, DocumentFormat, DocumentKind, FillRule, Geometry,
     GradientStop, ImageAdjustment, ImageCrop, LineCompound, MappingQuality, Object, ObjectKind,
-    OutlineItem, Paint, PathCommand, PptxAction, Rect, Shadow, SourceLocator, SourceRef,
+    OutlineItem, Paint, PathCommand, Rect, Shadow, SourceLocator, SourceRef,
     StrokeStyle, TextAlign, TextAutoFit, TextDirection, TextEffect, TextLayout, TextOrientation,
     TextParagraphLayout, TextRun, TextTabLeader, TextTabStop, TextVerticalAlign, Unit, UnitKind,
     Visual, VisualBrushChild,
@@ -2297,7 +2297,7 @@ struct Paragraph {
     dynamic_fields: Vec<DynamicField>,
     bookmarks: Vec<String>,
     page_references: Vec<PageReference>,
-    hyperlinks: Vec<PageReference>,
+    hyperlinks: Vec<page_fields::TextLink>,
     frame: Option<ParagraphFrame>,
     drop_cap: Option<(bool, u32, f32)>,
 }
@@ -5110,7 +5110,7 @@ fn page_reference_metadata(
 ) -> (
     HashMap<String, u32>,
     HashMap<u32, Vec<PageReference>>,
-    HashMap<u32, Vec<PageReference>>,
+    HashMap<u32, Vec<page_fields::TextLink>>,
 ) {
     let mut bookmarks = HashMap::new();
     let mut references = HashMap::new();
@@ -5205,61 +5205,6 @@ fn resolve_page_references(
             }
             replace_first_field_placeholder(&mut object.visual, &page);
         }
-    }
-}
-
-fn resolve_internal_hyperlinks(
-    objects: &mut [Object],
-    bookmarks: &HashMap<String, u32>,
-    hyperlinks: &HashMap<u32, Vec<PageReference>>,
-    part: &str,
-) {
-    let targets = bookmarks
-        .iter()
-        .filter_map(|(name, paragraph_index)| {
-            objects
-                .iter()
-                .filter_map(|object| match &object.source.locator {
-                    SourceLocator::Docx {
-                        kind: "paragraph",
-                        paragraph_index: Some(index),
-                        text_range,
-                        ..
-                    } if object.source.part == part && index == paragraph_index => Some((
-                        text_range.map_or(0, |(start, _)| start),
-                        object.stable_id.as_str(),
-                    )),
-                    _ => None,
-                })
-                .min_by_key(|(start, _)| *start)
-                .map(|(_, target)| (name.as_str(), target.to_owned()))
-        })
-        .collect::<HashMap<_, _>>();
-    for object in objects {
-        let SourceLocator::Docx {
-            paragraph_index: Some(paragraph_index),
-            text_range,
-            action,
-            ..
-        } = &mut object.source.locator
-        else {
-            continue;
-        };
-        let Some(target) = hyperlinks.get(paragraph_index).and_then(|links| {
-            links.iter().find_map(|link| {
-                (!text_range.is_some_and(|(start, end)| end <= link.start || start >= link.end))
-                    .then(|| targets.get(link.bookmark.as_str()))
-                    .flatten()
-            })
-        }) else {
-            continue;
-        };
-        *action = Some(PptxAction {
-            kind: "command".to_owned(),
-            action: Some("reveal".to_owned()),
-            target: Some(target.clone()),
-            tooltip: None,
-        });
     }
 }
 
@@ -6278,7 +6223,7 @@ fn parse_document_xml_with_styles(
     let mut source_object_count = 0_usize;
     let mut field_instruction_depth = None;
     let mut word_fields: Vec<WordFieldState> = Vec::new();
-    let mut internal_hyperlink: Option<(usize, String, u32)> = None;
+    let mut active_hyperlink: Option<(usize, String, u32)> = None;
     let mut pending_page_reference = None;
     let mut hidden_revision_depth = None;
     let mut hidden_fallback_depth = None;
@@ -7949,12 +7894,12 @@ fn parse_document_xml_with_styles(
                         }
                     }
                     "hyperlink" if paragraph.is_some() => {
-                        if internal_hyperlink.is_some() {
-                            return Err(format_error(part, "nested DOCX hyperlinks are invalid"));
-                        }
-                        if !empty
-                            && let Some(anchor) = optional_attribute(&attributes, "anchor", part)?
-                                .filter(|anchor| !anchor.is_empty())
+                        if !empty && active_hyperlink.is_none()
+                            && let Some(target) = optional_attribute(&attributes, "id", part)?
+                                .filter(|id| !id.is_empty())
+                                .map(|id| format!("rel:{id}"))
+                                .or(optional_attribute(&attributes, "anchor", part)?
+                                    .filter(|name| !name.is_empty()).map(|name| format!("#{name}")))
                         {
                             let start = paragraph
                                 .as_ref()
@@ -7966,7 +7911,7 @@ fn parse_document_xml_with_styles(
                                 })?
                                 .paragraph
                                 .text_length;
-                            internal_hyperlink = Some((depth, anchor, start));
+                            active_hyperlink = Some((depth, target, start));
                         }
                     }
                     "rPr"
@@ -10233,19 +10178,19 @@ fn parse_document_xml_with_styles(
                         }
                     }
                     "hyperlink" => {
-                        if internal_hyperlink
+                        if active_hyperlink
                             .as_ref()
                             .is_some_and(|(link_depth, _, _)| *link_depth == depth)
                         {
-                            let (_, bookmark, start) = internal_hyperlink.take().ok_or_else(|| {
+                            let (_, target, start) = active_hyperlink.take().ok_or_else(|| {
                                 format_error(part, "DOCX hyperlink parser state is inconsistent")
                             })?;
                             let current = paragraph.as_mut().ok_or_else(|| {
                                 format_error(part, "DOCX hyperlink has no parent paragraph")
                             })?;
                             if start < current.paragraph.text_length {
-                                current.paragraph.hyperlinks.push(PageReference {
-                                    bookmark,
+                                current.paragraph.hyperlinks.push(page_fields::TextLink {
+                                    target,
                                     start,
                                     end: current.paragraph.text_length,
                                 });
@@ -11949,25 +11894,6 @@ fn is_toc_field(instruction: &str) -> bool {
         .is_some_and(|field| field.eq_ignore_ascii_case("TOC"))
 }
 
-fn internal_hyperlink_bookmark(instruction: &str) -> Option<String> {
-    let mut tokens = instruction.split_whitespace();
-    if !tokens
-        .next()
-        .is_some_and(|field| field.eq_ignore_ascii_case("HYPERLINK"))
-    {
-        return None;
-    }
-    while let Some(token) = tokens.next() {
-        if token.eq_ignore_ascii_case("\\l") {
-            return tokens
-                .next()
-                .map(|bookmark| bookmark.trim_matches('"').to_owned())
-                .filter(|bookmark| !bookmark.is_empty());
-        }
-    }
-    None
-}
-
 /// Both field encodings enclose a cached result. Simple fields carry their
 /// instruction on the element, complex fields collect it from intervening runs.
 #[allow(clippy::too_many_arguments)]
@@ -12092,6 +12018,16 @@ fn finish_word_field(
         }
         return Ok(());
     }
+    if field.separated && field.paragraph_index == paragraph.index
+        && field.result_start < paragraph.text_length
+        && let Some(target) = page_fields::hyperlink_field(&field.instruction)
+    {
+        paragraph.hyperlinks.push(page_fields::TextLink {
+            target,
+            start: field.result_start,
+            end: paragraph.text_length,
+        });
+    }
     if field.simple_depth.is_some() {
         return Ok(());
     }
@@ -12103,16 +12039,6 @@ fn finish_word_field(
             start: field.result_start,
             end: paragraph.text_length,
             picture: field_date_time_picture(&field.instruction),
-        });
-    }
-    if field.separated
-        && field.result_start < paragraph.text_length
-        && let Some(bookmark) = internal_hyperlink_bookmark(&field.instruction)
-    {
-        paragraph.hyperlinks.push(PageReference {
-            bookmark,
-            start: field.result_start,
-            end: paragraph.text_length,
         });
     }
     if !field.separated && field.result_start == paragraph.text_length {
@@ -14994,6 +14920,15 @@ fn resolve_drawing_resources(
         .map(|relationship| (relationship.id.as_str(), relationship))
         .collect::<HashMap<_, _>>();
     let mut resolve_paragraph = |paragraph: &mut Paragraph| -> Result<(), Diagnostic> {
+        paragraph.hyperlinks.retain_mut(|link| {
+            let Some(id) = link.target.strip_prefix("rel:") else { return true };
+            let Some(relationship) = relationship_map.get(id).filter(|rel|
+                rel.type_uri.ends_with("/hyperlink") && rel.target.len() <= 2048
+                && (rel.external || rel.target.starts_with('#'))
+            ) else { return false };
+            link.target.clone_from(&relationship.target);
+            true
+        });
         for drawing in &mut paragraph.drawings {
             if let (Some(index), Some(theme_part)) =
                 (drawing.theme_fill_index, theme.part.as_deref())
@@ -15977,7 +15912,12 @@ fn layout_document_with_font_metrics_at(
         }
     }
     resolve_page_references(&mut layout.objects, &bookmarks, &page_references);
-    resolve_internal_hyperlinks(&mut layout.objects, &bookmarks, &hyperlinks, part);
+    page_fields::resolve_text_links(&mut layout.objects, &bookmarks, &hyperlinks, limits.max_document_objects, |object| {
+        match &object.source.locator {
+            SourceLocator::Docx { kind: "paragraph", paragraph_index, .. } if object.source.part == part => *paragraph_index,
+            _ => None,
+        }
+    });
 
     Ok(Document {
         fatal: false,
@@ -33749,6 +33689,34 @@ mod tests {
         };
 
         assert!((baseline(equations[0]) - baseline(equations[1])).abs() < 0.01);
+    }
+
+    #[test]
+    fn docx_hyperlinks_preserve_external_relationships_and_bookmark_actions() {
+        let package = Package::open(
+            include_bytes!("../../tests/fixtures/word-2007-table.docx"),
+            Limits::default(),
+        ).unwrap();
+        let document = parse(&package, PART, Vec::new()).unwrap();
+        assert!(document.objects.iter().any(|object| matches!(&object.source.locator,
+            SourceLocator::Docx { action: Some(action), .. }
+            if action.kind == "hyperlink" && action.target.as_deref() == Some("http://www.china-tea.org")
+        )));
+        let xml = br#"<w:document xmlns:w="w"><w:body>
+          <w:p><w:r><w:t>Before</w:t></w:r><w:hyperlink w:anchor="chapter"><w:r><w:t>Jump</w:t></w:r></w:hyperlink><w:fldSimple w:instr='HYPERLINK "https://example.org/path"'><w:r><w:t>Web</w:t></w:r></w:fldSimple></w:p>
+          <w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:bookmarkStart w:id="1" w:name="chapter"/><w:r><w:t>Target</w:t></w:r></w:p>
+        </w:body></w:document>"#;
+        let parsed = parse_document_xml(xml, Limits::default(), PART, Vec::new()).unwrap();
+        let document = layout_document(parsed, Limits::default(), PART).unwrap();
+        let target = document.objects.iter().find(|object| object.text.as_deref() == Some("Target")).unwrap();
+        assert!(document.objects.iter().any(|object| matches!(&object.source.locator,
+            SourceLocator::Docx { text_range: Some((6, 10)), action: Some(action), .. }
+                if action.action.as_deref() == Some("reveal") && action.target.as_ref() == Some(&target.stable_id)
+        )));
+        assert!(document.objects.iter().any(|object| matches!(&object.source.locator,
+            SourceLocator::Docx { text_range: Some((10, 13)), action: Some(action), .. }
+                if action.kind == "hyperlink" && action.target.as_deref() == Some("https://example.org/path")
+        )));
     }
 
     #[test]

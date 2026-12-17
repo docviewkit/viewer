@@ -1,0 +1,58 @@
+use office_viewer_core::{format::detect_and_parse, limits::Limits, model::SourceLocator};
+
+fn links(extension: &str) {
+    let bytes = std::fs::read(format!("tests/fixtures/document-links.{extension}")).unwrap();
+    let document = detect_and_parse(&bytes, Limits::default())
+        .unwrap()
+        .unwrap();
+    let actions: Vec<_> = document
+        .objects
+        .iter()
+        .filter(|o| o.unit_index == 0)
+        .filter_map(|o| match &o.source.locator {
+            SourceLocator::PptxShape { metadata, .. } => metadata.click_action.as_ref(),
+            SourceLocator::OdpElement { action, .. }
+            | SourceLocator::Xps { action, .. }
+            | SourceLocator::Ofd { action, .. } => action.as_ref(),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        actions
+            .iter()
+            .any(|a| a.target.as_deref() == Some("https://example.com/docs")),
+        "{actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| matches!(
+            a.target.as_deref(),
+            Some("1" | "#Last" | "ppt/slides/slide2.xml")
+        )),
+        "{actions:?}"
+    );
+}
+#[test]
+fn pptx_links() {
+    links("pptx");
+}
+#[test]
+fn odp_links() {
+    links("odp");
+}
+#[test]
+fn xps_links() {
+    links("xps");
+}
+#[test]
+fn ofd_links() {
+    links("ofd");
+}
+
+#[test]
+fn table_link_is_limited_to_the_first_run() {
+    let document = detect_and_parse(include_bytes!("fixtures/table-links.pptx"), Limits::default()).unwrap().unwrap();
+    assert!(document.objects.iter().any(|object| matches!(&object.source.locator,
+        SourceLocator::PptxShape { row: Some(0), column: Some(0), text_range: Some((0, 4)), metadata, .. }
+        if metadata.click_action.as_ref().and_then(|link| link.target.as_deref()) == Some("https://example.com/docs")
+    )));
+}

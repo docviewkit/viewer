@@ -328,6 +328,22 @@ pub struct PptxAction {
     pub tooltip: Option<String>,
 }
 
+impl PptxAction {
+    pub(crate) fn web(target: &str) -> Option<Self> {
+        let (scheme, host) = target.split_once("://")?;
+        if target.len() > 2048 || host.is_empty() || target.chars().any(char::is_control)
+            || !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        {
+            return None;
+        }
+        Some(Self { kind: "hyperlink".into(), action: None, target: Some(target.into()), tooltip: None })
+    }
+
+    pub(crate) fn navigate(index: usize) -> Self {
+        Self { kind: "command".into(), action: Some("navigate".into()), target: Some(index.to_string()), tooltip: None }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PptxObjectMetadata {
     pub name: Option<String>,
@@ -348,12 +364,15 @@ pub enum SourceLocator {
         metadata: PptxObjectMetadata,
     },
     OdpElement {
+        text_range: Option<(u32, u32)>,
+        action: Option<PptxAction>,
         element_id: Option<String>,
         path: String,
         row: Option<u32>,
         column: Option<u32>,
     },
     Xlsx {
+        action: Option<PptxAction>,
         kind: &'static str,
         sheet_name: String,
         address: Option<String>,
@@ -361,6 +380,7 @@ pub enum SourceLocator {
         drawing_id: Option<u32>,
     },
     Ods {
+        action: Option<PptxAction>,
         kind: &'static str,
         table_name: String,
         row: Option<u32>,
@@ -379,6 +399,7 @@ pub enum SourceLocator {
         action: Option<PptxAction>,
     },
     Odt {
+        action: Option<PptxAction>,
         kind: &'static str,
         element_id: Option<String>,
         path: String,
@@ -387,6 +408,7 @@ pub enum SourceLocator {
         text_range: Option<(u32, u32)>,
     },
     Flat {
+        action: Option<PptxAction>,
         kind: &'static str,
         index: Option<u32>,
         row: Option<u32>,
@@ -394,6 +416,7 @@ pub enum SourceLocator {
         text_range: Option<(u32, u32)>,
     },
     Legacy {
+        action: Option<PptxAction>,
         kind: &'static str,
         stream: String,
         record_offset: Option<u32>,
@@ -402,6 +425,8 @@ pub enum SourceLocator {
         text_range: Option<(u32, u32)>,
     },
     Iwork {
+        text_range: Option<(u32, u32)>,
+        action: Option<PptxAction>,
         kind: &'static str,
         component: String,
     },
@@ -412,10 +437,12 @@ pub enum SourceLocator {
         action: Option<PptxAction>,
     },
     Xps {
+        action: Option<PptxAction>,
         kind: &'static str,
         path: String,
     },
     Ofd {
+        action: Option<PptxAction>,
         kind: &'static str,
         path: String,
     },

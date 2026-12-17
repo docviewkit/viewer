@@ -60,6 +60,8 @@ const KEYNOTE_SLIDE_NODE_TYPE: u64 = 4;
 const KEYNOTE_SLIDE_TYPE: u64 = 5;
 const KEYNOTE_PLACEHOLDER_TYPE: u64 = 7;
 const IWORK_TEXT_STORAGE_TYPE: u64 = 2_001;
+const IWORK_WEB_LINK_TYPE: u64 = 2_032;
+const IWORK_DOCUMENT_LINK_TYPE: u64 = 2_039;
 const IWORK_TEXT_FLOW_TYPE: u64 = 2_410;
 const IWORK_DRAWABLE_ATTACHMENT_TYPE: u64 = 2_003;
 const IWORK_TEXT_SHAPE_TYPE: u64 = 2_011;
@@ -332,6 +334,7 @@ struct KeynoteTextStorage {
     character_styles: Vec<KeynoteStyleChange>,
     drop_cap_styles: Vec<KeynoteStyleChange>,
     attachments: Vec<KeynoteStyleChange>,
+    hyperlinks: Vec<KeynoteStyleChange>,
     sections: Vec<KeynoteStyleChange>,
 }
 
@@ -2368,6 +2371,7 @@ fn numbers_document(
     let mut units = Vec::new();
     let mut objects = Vec::new();
     let mut embedded_fonts = Vec::new();
+    let mut sheet_units = HashMap::new();
     for sheet_identifier in sheet_references {
         let (sheet_part, sheet) = messages
             .message(sheet_identifier, NUMBERS_SHEET_TYPE)?
@@ -2518,6 +2522,7 @@ fn numbers_document(
                 ),
                 Err(error) => return Err(error),
             }
+            sheet_units.insert(sheet_identifier, first_unit);
             units.push(Unit {
                 kind: UnitKind::Sheet,
                 index: unit_index,
@@ -2649,6 +2654,9 @@ fn numbers_document(
                 unit.height = unit.height.max(object.bounds.y + object.bounds.height);
             }
         }
+        if units.len() > first_unit {
+            sheet_units.insert(sheet_identifier, first_unit);
+        }
     }
     if units.is_empty() {
         return Err(Diagnostic::fatal(
@@ -2660,6 +2668,7 @@ fn numbers_document(
         .in_part(DOCUMENT_COMPONENT));
     }
 
+    resolve_numbers_sheet_links(&messages, &sheet_units, &mut objects);
     Ok(Document {
         fatal: false,
         format: Some(DocumentFormat::Numbers),
@@ -3201,6 +3210,10 @@ fn numbers_table(
                 part: cell.part.clone(),
                 mapping: MappingQuality::Exact,
                 locator: SourceLocator::Iwork {
+                    text_range: None,
+                    action: cell
+                        .text_storage
+                        .and_then(|id| iwork_cell_link(messages, id, limits)),
                     kind: "cell",
                     component: format!("{}#{address}", cell.part),
                 },
@@ -3252,6 +3265,8 @@ fn numbers_table(
                 part: model_part.to_owned(),
                 mapping: MappingQuality::Exact,
                 locator: SourceLocator::Iwork {
+                    text_range: None,
+                    action: None,
                     kind: "cell",
                     component: format!("{model_part}#border-{orientation}"),
                 },
@@ -4947,6 +4962,14 @@ fn pages_document(
                     .stable_id
                     .push_str(&format!("-fragment-{target_index}"));
             }
+            iwork_text_links(
+                &mut objects,
+                &body,
+                target.range_start..target.range_end,
+                &archives,
+                DOCUMENT_COMPONENT,
+                limits,
+            );
         }
 
         pages_attachment_objects(
@@ -7573,6 +7596,8 @@ fn iwork_push_pdf_objects(
                 part: part.to_owned(),
                 mapping: MappingQuality::Exact,
                 locator: SourceLocator::Iwork {
+                    text_range: None,
+                    action: None,
                     kind: source_kind,
                     component: if visual_coordinates_are_final {
                         format!("embedded-pdf-archive-{identifier}")
@@ -8343,7 +8368,7 @@ fn pages_push_table_grid(
     merges: &[NumbersMerge],
     borders: Option<&[NumbersTableBorder]>,
     row_start: u32,
-) -> Result<Vec<(u64, Rect)>, Diagnostic> {
+) -> Result<Vec<(u64, usize)>, Diagnostic> {
     let mut attachments = Vec::new();
     if rows == 0 || column_widths.is_empty() || row_heights.len() != rows as usize {
         return Ok(attachments);
@@ -8700,7 +8725,7 @@ fn pages_push_table_grid(
             },
         )?;
         if let Some(storage) = cell.text_storage {
-            attachments.push((storage, objects.last().unwrap().bounds));
+            attachments.push((storage, objects.len() - 1));
         }
     }
     Ok(attachments)
@@ -8714,14 +8739,18 @@ fn iwork_table_cell_images(
     stylesheet_archives: &[IwaArchive],
     messages: &NumbersMessageSpace,
     data_files: &[(u64, String)],
-    cells: &[(u64, Rect)],
+    cells: &[(u64, usize)],
     unit_index: u32,
     limits: Limits,
     objects: &mut Vec<Object>,
     embedded_fonts: &mut Vec<EmbeddedFont>,
     embedded_pdf_scale: f32,
 ) -> Result<(), Diagnostic> {
-    for (identifier, bounds) in cells {
+    for (identifier, index) in cells {
+        let bounds = objects[*index].bounds;
+        if let SourceLocator::Iwork { action, .. } = &mut objects[*index].source.locator {
+            *action = iwork_cell_link(messages, *identifier, limits);
+        }
         let Some((part, message)) = messages.message(*identifier, IWORK_TEXT_STORAGE_TYPE)? else {
             continue;
         };
@@ -8890,6 +8919,8 @@ fn pages_push_object(
             part: DOCUMENT_COMPONENT.to_owned(),
             mapping,
             locator: SourceLocator::Iwork {
+                text_range: None,
+                action: None,
                 kind: source_kind,
                 component: format!("archive-{identifier}"),
             },
@@ -10942,6 +10973,14 @@ fn keynote_native_text_object(
         MappingQuality::Derived,
         visual,
     )?;
+    iwork_text_links(
+        objects,
+        &storage,
+        range_start..range_end,
+        archives,
+        part,
+        limits,
+    );
     Ok(true)
 }
 
@@ -14084,6 +14123,8 @@ fn keynote_push_chart_child(
             part: part.to_owned(),
             mapping: MappingQuality::Derived,
             locator: SourceLocator::Iwork {
+                text_range: None,
+                action: None,
                 kind: "chart-series",
                 component: format!("archive-{identifier}"),
             },
@@ -14151,6 +14192,8 @@ fn push_keynote_native_object(
             part: part.to_owned(),
             mapping,
             locator: SourceLocator::Iwork {
+                text_range: None,
+                action: None,
                 kind: source_kind,
                 component: format!("archive-{identifier}"),
             },
@@ -16712,6 +16755,188 @@ fn iwork_float_pair(bytes: &[u8], part: &str) -> Result<(f32, f32), Diagnostic> 
     Ok((first.unwrap_or(0.0), second.unwrap_or(0.0)))
 }
 
+// TSWP uses UTF-16 storage coordinates. Resolve the authored label in the
+// displayed fragment because field expansion can shift its visible position.
+fn iwork_text_links(
+    objects: &mut Vec<Object>,
+    storage: &KeynoteTextStorage,
+    range: std::ops::Range<usize>,
+    archives: &[IwaArchive],
+    part: &str,
+    limits: Limits,
+) {
+    if storage.hyperlinks.is_empty() || objects.is_empty() {
+        return;
+    }
+    let parent = objects.len() - 1;
+    let mut cursor = 0;
+    let mut scalar_offset = 0;
+    let first = storage
+        .hyperlinks
+        .partition_point(|change| change.character_index <= range.start)
+        .saturating_sub(1);
+    let mut previous = 0;
+    let mut byte = 0;
+    for (i, change) in storage.hyperlinks.iter().enumerate().skip(first) {
+        if change.character_index >= range.end {
+            break;
+        }
+        let Some(id) = change.identifier else {
+            continue;
+        };
+        let start = change.character_index.max(range.start);
+        let end = storage
+            .hyperlinks
+            .get(i + 1)
+            .map_or(range.end, |change| change.character_index.min(range.end));
+        if start >= end {
+            continue;
+        }
+        let Some(delta) = keynote_utf16_byte_offset(&storage.text[byte..], start - previous) else {
+            continue;
+        };
+        let from = byte + delta;
+        let Some(length) = keynote_utf16_byte_offset(&storage.text[from..], end - start) else {
+            continue;
+        };
+        let to = from + length;
+        previous = end;
+        byte = to;
+        let label = normalize_keynote_text(&storage.text[from..to]);
+        let Some(text) = objects[parent].text.as_deref() else {
+            return;
+        };
+        if label.is_empty() {
+            continue;
+        }
+        let Some(offset) = text[cursor..].find(&label) else {
+            continue;
+        };
+        let begin = scalar_offset + text[cursor..cursor + offset].chars().count();
+        scalar_offset = begin + label.chars().count();
+        cursor += offset + label.len();
+        let Ok(Some(message)) = archive_message(archives, id, IWORK_WEB_LINK_TYPE, part) else {
+            continue;
+        };
+        let Some(link) = iwork_web_link(message, part) else {
+            continue;
+        };
+        if label == text {
+            if let SourceLocator::Iwork { action, .. } = &mut objects[parent].source.locator {
+                *action = Some(link);
+            }
+            return;
+        }
+        let mut source = objects[parent].source.clone();
+        if let SourceLocator::Iwork {
+            kind,
+            action,
+            text_range,
+            ..
+        } = &mut source.locator
+        {
+            *kind = "hyperlink";
+            *action = Some(link);
+            *text_range = Some((begin as u32, scalar_offset as u32));
+            super::page_fields::push_link_region(
+                objects,
+                parent,
+                source,
+                limits.max_document_objects,
+            );
+        }
+    }
+}
+
+fn iwork_web_link(message: &IwaMessage, part: &str) -> Option<crate::model::PptxAction> {
+    let url = numbers_first_bytes(&message.payload, 2, part).ok()??;
+    crate::model::PptxAction::web(std::str::from_utf8(url).ok()?)
+}
+
+fn iwork_cell_link(
+    messages: &NumbersMessageSpace,
+    storage: u64,
+    limits: Limits,
+) -> Option<crate::model::PptxAction> {
+    let (part, message) = messages.message(storage, IWORK_TEXT_STORAGE_TYPE).ok()??;
+    let table = numbers_first_bytes(&message.payload, 11, part).ok()??;
+    let links = keynote_attribute_references(table, part, limits).ok()?;
+    let id = links.iter().find_map(|change| change.identifier)?;
+    let (part, message) = messages.any_message(id).ok()??;
+    match message.message_type {
+        IWORK_WEB_LINK_TYPE => iwork_web_link(message, part),
+        IWORK_DOCUMENT_LINK_TYPE => {
+            let raw = numbers_first_bytes(&message.payload, 2, part).ok()??;
+            let uuid = std::str::from_utf8(raw).ok()?.strip_prefix("?sheetid=")?;
+            if uuid.len() != 36 {
+                return None;
+            }
+            Some(crate::model::PptxAction {
+                kind: "command".into(),
+                action: Some("sheetid".into()),
+                target: Some(uuid.replace('-', "").to_ascii_uppercase()),
+                tooltip: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+// UUIDs in the package metadata are two little-endian uint64 values.
+// Resolve only emitted sheet units so an omitted sheet cannot shift a link.
+fn resolve_numbers_sheet_links(
+    messages: &NumbersMessageSpace,
+    sheets: &HashMap<u64, usize>,
+    objects: &mut [Object],
+) {
+    let mut links = objects
+        .iter_mut()
+        .filter_map(|object| match &mut object.source.locator {
+            SourceLocator::Iwork { action, .. }
+                if action.as_ref().and_then(|a| a.action.as_deref()) == Some("sheetid") =>
+            {
+                Some(action)
+            }
+            _ => None,
+        })
+        .peekable();
+    if links.peek().is_none() {
+        return;
+    }
+    let mut targets = HashMap::new();
+    let part = METADATA_COMPONENT;
+    for message in messages
+        .archives
+        .iter()
+        .filter(|a| a.part == part)
+        .flat_map(|a| &a.archive.messages)
+        .filter(|m| m.message_type == IWORK_PACKAGE_METADATA_TYPE)
+    {
+        for component in numbers_bytes(&message.payload, 3, part).unwrap_or_default() {
+            for entry in numbers_bytes(component, 11, part).unwrap_or_default() {
+                if let Ok(Some(id)) = numbers_varint(entry, 1, part)
+                    && let Some(&index) = sheets.get(&id)
+                    && let Ok(Some(uuid)) = numbers_first_bytes(entry, 2, part)
+                    && let Ok(Some(low)) = numbers_varint(uuid, 1, part)
+                    && let Ok(Some(high)) = numbers_varint(uuid, 2, part)
+                {
+                    targets.insert(
+                        format!("{:016X}{:016X}", low.swap_bytes(), high.swap_bytes()),
+                        index,
+                    );
+                }
+            }
+        }
+    }
+    for action in links {
+        *action = action
+            .as_ref()
+            .and_then(|a| a.target.as_ref())
+            .and_then(|uuid| targets.get(uuid))
+            .map(|index| crate::model::PptxAction::navigate(*index));
+    }
+}
+
 fn keynote_storage_text(
     bytes: &[u8],
     part: &str,
@@ -16782,6 +17007,12 @@ fn keynote_storage_text(
                         list_level,
                     });
                 }
+            }
+            (11, 2) => {
+                let table =
+                    read_iwa_length_delimited(bytes, &mut cursor, part, "iWork link table")?;
+                storage.hyperlinks =
+                    keynote_attribute_references(table, part, limits).unwrap_or_default();
             }
             (field @ (5 | 7 | 8 | 9 | 17 | 28), 2) => {
                 let table = read_iwa_length_delimited(
@@ -20211,6 +20442,56 @@ fn image_limit_error(part: &str, message: impl Into<String>) -> Diagnostic {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn numbers_sheet_link_resolves_metadata_uuid() {
+        let parsed = detect_and_parse(
+            include_bytes!("../../tests/fixtures/cell-links.numbers"),
+            Limits::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.units[1].name, "Last Page");
+        assert!(parsed.objects.iter().any(|object| {
+            object.text.as_deref() == Some("Jump")
+                && matches!(&object.source.locator, SourceLocator::Iwork { action: Some(link), .. }
+                    if link == &crate::model::PptxAction::navigate(1))
+        }));
+    }
+
+    #[test]
+    fn real_iwork_links_survive_scene_encoding() {
+        let mut failed = Vec::new();
+        for (bytes, url) in [
+            (
+                include_bytes!("../../tests/fixtures/cell-links.numbers").as_slice(),
+                "https://example.org/guide",
+            ),
+            (
+                include_bytes!("../../tests/fixtures/pages-text-alignment.pages").as_slice(),
+                "https://www.umeng.com/page/policy",
+            ),
+            (
+                include_bytes!("../../tests/fixtures/keynote-first-line-indent.key").as_slice(),
+                "http://www.campcaleb.com/",
+            ),
+        ] {
+            let document = detect_and_parse(bytes, Limits::default()).unwrap().unwrap();
+            let scene = crate::protocol::encode(&document).unwrap();
+            if !scene.windows(11).any(|w| w == b"clickTarget")
+                || !document.objects.iter().any(|object| {
+                    matches!(
+                        &object.source.locator,
+                        SourceLocator::Iwork { action: Some(action), .. }
+                            if action.target.as_deref() == Some(url)
+                    )
+                })
+            {
+                failed.push(url);
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
     #[test]
     fn real_presenter_notes_case() {
         let bytes = include_bytes!("../../tests/fixtures/presenter-notes.key");
@@ -26423,6 +26704,7 @@ trailer << /Root 1 0 R >>
                 SourceLocator::Iwork {
                     kind: "image",
                     ref component,
+                    ..
                 } if component.starts_with("embedded-pdf-archive-")
             ) && matches!(object.visual, Visual::Layer { .. })
         }));

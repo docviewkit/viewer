@@ -138,7 +138,8 @@ pub mod ods;
 pub mod odt;
 #[cfg(feature = "native-formats")]
 mod omml;
-#[cfg(any(feature = "native-formats", feature = "odf-formats"))]
+#[cfg(any(feature = "native-formats", feature = "odf-formats", feature = "legacy-office-formats", feature = "iwork-formats"))]
+#[cfg_attr(not(any(feature = "native-formats", feature = "odf-formats")), allow(dead_code))]
 mod page_fields;
 #[cfg(any(feature = "iwork-formats", feature = "pdf-formats"))]
 pub mod pdf;
@@ -206,6 +207,74 @@ pub(crate) fn calculate_spreadsheet(
 pub mod ofd;
 #[cfg(feature = "xps-formats")]
 pub mod xps;
+
+/// Preserve authored cell destinations without following relationships or evaluating formulas.
+#[cfg(any(
+    feature = "native-formats",
+    feature = "odf-formats",
+    feature = "legacy-office-formats"
+))]
+fn cell_link(value: &str) -> Option<crate::model::PptxAction> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 2048 || value.chars().any(char::is_control) {
+        return None;
+    }
+    let Some(reference) = value.strip_prefix('#') else {
+        return crate::model::PptxAction::web(value);
+    };
+    let (sheet, address) = reference
+        .rsplit_once('!')
+        .or_else(|| reference.rsplit_once('.'))
+        .unwrap_or(("", reference));
+    let sheet = sheet.trim_start_matches('$');
+    let sheet = sheet
+        .strip_prefix('\'')
+        .and_then(|name| name.strip_suffix('\''))
+        .unwrap_or(sheet)
+        .replace("''", "'");
+    let address = address
+        .split(':')
+        .next()?
+        .replace('$', "")
+        .to_ascii_uppercase();
+    let letters = address.bytes().take_while(u8::is_ascii_uppercase).count();
+    if !(1..=3).contains(&letters)
+        || !matches!(address[letters..].parse::<u32>(), Ok(1..=1_048_576))
+    {
+        return None;
+    }
+    Some(crate::model::PptxAction {
+        kind: "command".into(),
+        action: Some("cell".into()),
+        target: Some(format!("{sheet}!{address}")),
+        tooltip: None,
+    })
+}
+
+#[cfg(any(feature = "native-formats", feature = "odf-formats"))]
+fn formula_cell_link(formula: &str) -> Option<crate::model::PptxAction> {
+    let formula = formula.trim();
+    let formula = formula
+        .strip_prefix("of:")
+        .unwrap_or(formula)
+        .trim_start_matches('=')
+        .trim();
+    let (function, arguments) = formula.split_once('(')?;
+    if !function.trim().eq_ignore_ascii_case("HYPERLINK") {
+        return None;
+    }
+    // A concatenated expression is not a literal URL. Never open just its prefix.
+    let args = arguments
+        .strip_suffix(')')?
+        .trim_start()
+        .strip_prefix('"')?;
+    let (target, tail) = args.split_once('"')?;
+    let tail = tail.trim_start();
+    if !tail.is_empty() && !tail.starts_with([',', ';']) {
+        return None;
+    }
+    cell_link(target)
+}
 
 #[cfg(any(feature = "native-formats", feature = "odf-formats"))]
 pub(super) const DEFAULT_SHEET_COLUMN_WIDTH: f32 = 96.0;

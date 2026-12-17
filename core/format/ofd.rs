@@ -514,6 +514,7 @@ fn signature_warning(part: &str, fidelity: Fidelity, message: impl Into<String>)
 pub(crate) struct PreparedOfd {
     bytes: PreparedBytes,
     page_parts: Vec<String>,
+    page_ids: Vec<String>,
     templates: HashMap<String, String>,
     annotation_parts: Vec<Vec<String>>,
     outline: Vec<OutlineItem>,
@@ -899,6 +900,7 @@ fn prepare_impl(
             PreparedBytes::Retained,
         ),
         page_parts,
+        page_ids,
         templates,
         annotation_parts,
         outline,
@@ -1036,6 +1038,15 @@ impl PreparedOfd {
                 render_seal(seal, page_index as u32, self.limits, &mut document);
             }
         }
+        for object in &mut document.objects {
+            if let SourceLocator::Ofd { action, .. } = &mut object.source.locator
+                && let Some(link) = action.as_mut()
+                && link.kind == "page"
+            {
+                *action = link.target.as_ref().and_then(|id| self.page_ids.iter().position(|p| p == id))
+                    .map(crate::model::PptxAction::navigate);
+            }
+        }
         Ok(document)
     }
 }
@@ -1157,6 +1168,7 @@ fn render_seal(seal: &SealAppearance, unit_index: u32, limits: Limits, document:
             part: seal.source_part.clone(),
             mapping: MappingQuality::Exact,
             locator: SourceLocator::Ofd {
+                action: None,
                 kind: "seal",
                 path: "/Signature/SignedInfo/StampAnnot".to_owned(),
             },
@@ -1313,6 +1325,7 @@ fn render_page(
         if object_limit_reached(document, package.limits().max_document_objects, page_part) {
             return;
         }
+        let first = document.objects.len();
         let draw_param = node.attribute("DrawParam").or(inherited_draw_param);
         match node.local_name() {
             "TextObject" => render_text(
@@ -1498,6 +1511,24 @@ fn render_page(
                             "OFD Appearance has no valid Boundary; content retained without translation",
                         ));
                     }
+                }
+            }
+        }
+        if let Some(actions) = node.children.iter().find(|child| child.local_name() == "Actions")
+            && let Some(click) = actions.children.iter().find(|a| a.attribute("Event") == Some("CLICK"))
+            && let Some(link) = click.children.iter().find_map(|child| match child.local_name() {
+                "URI" => crate::model::PptxAction::web(child.attribute("URI")?),
+                "Goto" => {
+                    let id = child.children.iter().find(|c| c.local_name() == "Dest")?.attribute("PageID")?;
+                    if id.len() > 32 { return None; }
+                    Some(crate::model::PptxAction {kind:"page".into(), action:None, target:Some(id.into()), tooltip:None})
+                }
+                _ => None,
+            })
+        {
+            for object in &mut document.objects[first..] {
+                if let SourceLocator::Ofd { action, .. } = &mut object.source.locator {
+                    action.get_or_insert_with(|| link.clone());
                 }
             }
         }
@@ -1744,6 +1775,7 @@ fn render_path(
             part: page_part.to_owned(),
             mapping: MappingQuality::Exact,
             locator: SourceLocator::Ofd {
+                action: None,
                 kind: "path",
                 path: format!("/Page/Content/PathObject[{source_id}]"),
             },
@@ -2335,6 +2367,7 @@ fn render_text(
             part: page_part.to_owned(),
             mapping: MappingQuality::Exact,
             locator: SourceLocator::Ofd {
+                action: None,
                 kind: "text",
                 path: format!("/Page/Content/TextObject[{source_id}]"),
             },
@@ -2533,6 +2566,7 @@ fn render_image(
             part: page_part.to_owned(),
             mapping: MappingQuality::Exact,
             locator: SourceLocator::Ofd {
+                action: None,
                 kind: "image",
                 path: format!("/Page/Content/ImageObject[{source_id}]"),
             },

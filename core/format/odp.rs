@@ -2960,6 +2960,23 @@ fn reserve_note_text(
     })
 }
 
+fn attach_slide_links(objects: &mut Vec<Object>, first: usize, links: &mut Vec<(usize, usize, crate::model::PptxAction)>,
+    container: Option<crate::model::PptxAction>, limit: usize) {
+    if let Some(link) = container {
+        for object in &mut objects[first..] {
+            if let SourceLocator::OdpElement { action, .. } = &mut object.source.locator {
+                *action = Some(link.clone());
+            }
+        }
+    }
+    if links.is_empty() { return; }
+    let Some(index) = (first..objects.len()).find(|&i| objects[i].text.is_some()) else {
+        links.clear();
+        return;
+    };
+    super::page_fields::attach_run_links(objects, index, std::mem::take(links), limit);
+}
+
 fn parse_content_with_font_metrics(
     package: &dyn OdpSource,
     page_sizes: &HashMap<String, PageSize>,
@@ -2976,8 +2993,11 @@ fn parse_content_with_font_metrics(
     let shape_anchors = parse_odf_shape_anchors(&bytes, package)?;
     let mut depth = 0_usize;
     let mut page = None;
-    let mut frame = None;
-    let mut shape = None;
+    let mut frame: Option<FrameState> = None;
+    let mut shape: Option<DrawShapeState> = None;
+    let mut links = Vec::new();
+    let mut pending_link = None;
+    let mut container_link = None;
     let mut table = None;
     let mut chart: Option<OdpChartParseState> = None;
     let mut notes_depth = None;
@@ -3087,6 +3107,24 @@ fn parse_content_with_font_metrics(
                     unsupported_geometry_reported = true;
                 }
                 match local {
+                    "a" | "event-listener" if page.is_some() => {
+                        if let Some(target) = optional_attribute(&attributes, "href", CONTENT_PART)?
+                            && target.len() <= 2048
+                            && let Some(link) = if target.starts_with('#') {
+                                Some(crate::model::PptxAction { kind:"slide".into(), action:None, target:Some(target), tooltip:None })
+                            } else { crate::model::PptxAction::web(&target) }
+                        {
+                            if namespace == Some(TEXT_NS) && !empty {
+                                if let Some(text) = frame.as_ref().map(|v| &v.text).or_else(|| shape.as_ref().map(|v| &v.text)) {
+                                    pending_link = Some((depth, text.len(), link));
+                                }
+                            } else if (local == "event-listener" && optional_attribute(&attributes, "event-name", CONTENT_PART)?
+                                .is_some_and(|event| event.ends_with(":click") || event == "click"))
+                                || (namespace == Some(DRAW_NS) && !empty) {
+                                container_link = Some(link);
+                            }
+                        }
+                    }
                     "page" => {
                         if page.is_some() {
                             return Err(format_error(CONTENT_PART, "nested slides are invalid"));
@@ -3227,6 +3265,8 @@ fn parse_content_with_font_metrics(
                                     MappingQuality::Derived
                                 },
                                 locator: SourceLocator::OdpElement {
+                                    text_range: None,
+                                    action: None,
                                     element_id,
                                     path: format!(
                                         "/office:document-content/office:body/office:presentation/draw:page[{}]/draw:g[{}]",
@@ -4358,6 +4398,15 @@ fn parse_content_with_font_metrics(
                             package.limits().max_relationship_edges,
                         )?;
                     }
+                } else if local == "a" && pending_link.is_none() {
+                    container_link = None;
+                } else if local == "a" && pending_link.as_ref().is_some_and(|(d, _, _)| *d == depth) {
+                    if let Some((_, start, link)) = pending_link.take()
+                        && let Some(text) = frame.as_ref().map(|v| &v.text).or_else(|| shape.as_ref().map(|v| &v.text))
+                        && start < text.len()
+                    {
+                        links.push((start, text.len(), link));
+                    }
                 } else if local == "p" {
                     if let Some(current) = chart.as_mut() {
                         current.end_paragraph(depth);
@@ -4669,6 +4718,7 @@ fn parse_content_with_font_metrics(
                             package.limits().max_document_objects,
                         )?;
                     }
+                    attach_slide_links(&mut objects, image_object_count, &mut links, container_link.take(), package.limits().max_document_objects);
                 } else if matches!(
                     local,
                     "rect"
@@ -4689,6 +4739,7 @@ fn parse_content_with_font_metrics(
                         .as_ref()
                         .map(|page| page.unit_index)
                         .ok_or_else(|| format_error(CONTENT_PART, "shape has no parent slide"))?;
+                    let first = objects.len();
                     push_draw_shape(
                         current,
                         unit_index,
@@ -4700,6 +4751,7 @@ fn parse_content_with_font_metrics(
                         &mut image_resources.materialized_bytes,
                         package.limits().max_total_uncompressed_bytes,
                     )?;
+                    attach_slide_links(&mut objects, first, &mut links, container_link.take(), package.limits().max_document_objects);
                 } else if local == "g"
                     && groups.last().is_some_and(|group| group.depth == depth)
                 {
@@ -7508,6 +7560,8 @@ fn push_draw_shape(
             part: CONTENT_PART.to_owned(),
             mapping,
             locator: SourceLocator::OdpElement {
+                text_range: None,
+                action: None,
                 element_id: shape.element_id,
                 path: shape.path,
                 row: None,
@@ -7635,6 +7689,8 @@ fn push_odp_background(
             part: CONTENT_PART.to_owned(),
             mapping: MappingQuality::Derived,
             locator: SourceLocator::OdpElement {
+                text_range: None,
+                action: None,
                 element_id: None,
                 path: format!(
                     "/office:document-content/office:body/office:presentation/draw:page[{}]",
@@ -7752,6 +7808,8 @@ fn push_master_template(
                 MappingQuality::Derived
             },
             locator: SourceLocator::OdpElement {
+                text_range: None,
+                action: None,
                 element_id: template.element_id.clone(),
                 path: template.path.clone(),
                 row: None,
@@ -7909,6 +7967,8 @@ fn push_odp_table(
             part: CONTENT_PART.to_owned(),
             mapping,
             locator: SourceLocator::OdpElement {
+                text_range: None,
+                action: None,
                 element_id: table.element_id.clone(),
                 path: format!(
                     "/office:document-content/office:body/office:presentation/draw:page[{}]/table:table[1]",
@@ -8050,6 +8110,8 @@ fn push_odp_table(
                         MappingQuality::Derived
                     },
                     locator: SourceLocator::OdpElement {
+                        text_range: None,
+                        action: None,
                         element_id: cell.element_id.clone(),
                         path: format!(
                             "/office:document-content/office:body/office:presentation/draw:page[{}]/table:table[1]/table:table-row[{}]/table:table-cell[{}]",
@@ -8366,6 +8428,8 @@ fn push_odp_chart(
             part: CONTENT_PART.to_owned(),
             mapping,
             locator: SourceLocator::OdpElement {
+                text_range: None,
+                action: None,
                 element_id: frame.element_id.clone(),
                 path: format!(
                     "/office:document-content/office:body/office:presentation/draw:page[{}]/draw:frame[{}]/chart:chart[1]",
@@ -9188,6 +9252,8 @@ fn push_odp_chart_text(
             part: source_part.to_owned(),
             mapping,
             locator: SourceLocator::OdpElement {
+                text_range: None,
+                action: None,
                 element_id: frame.element_id.clone(),
                 path: format!(
                     "/office:document-content/office:body/office:presentation/draw:page[{}]/draw:frame[{}]/chart:chart[1]/{source_path}",
@@ -9259,6 +9325,8 @@ fn push_odp_chart_shape(
             part: source_part.to_owned(),
             mapping,
             locator: SourceLocator::OdpElement {
+                text_range: None,
+                action: None,
                 element_id: frame.element_id.clone(),
                 path: format!(
                     "/office:document-content/office:body/office:presentation/draw:page[{}]/draw:frame[{}]/chart:chart[1]/{}",
@@ -9322,6 +9390,8 @@ fn push_odp_math(
                 MappingQuality::Derived
             },
             locator: SourceLocator::OdpElement {
+                text_range: None,
+                action: None,
                 element_id: frame.element_id.clone(),
                 path: format!(
                     "/office:document-content/office:body/office:presentation/draw:page[{}]/draw:frame[{}]/draw:object[1]/math:math[1]",
@@ -9373,6 +9443,8 @@ fn push_odp_placeholder(
                 MappingQuality::Derived
             },
             locator: SourceLocator::OdpElement {
+                text_range: None,
+                action: None,
                 element_id: frame.element_id.clone(),
                 path: format!(
                     "/office:document-content/office:body/office:presentation/draw:page[{}]/draw:frame[{}]/draw:object[1]",
@@ -10710,6 +10782,8 @@ fn push_image_frame(
             part: CONTENT_PART.to_owned(),
             mapping,
             locator: SourceLocator::OdpElement {
+                text_range: None,
+                action: None,
                 element_id: frame.element_id.clone(),
                 path: path.clone(),
                 row: None,
@@ -10872,6 +10946,8 @@ fn attach_media_frame(
             part: CONTENT_PART.to_owned(),
             mapping,
             locator: SourceLocator::OdpElement {
+                text_range: None,
+                action: None,
                 element_id: frame.element_id.clone(),
                 path,
                 row: None,
@@ -10928,6 +11004,8 @@ fn push_image_frame_stroke(
             part: CONTENT_PART.to_owned(),
             mapping,
             locator: SourceLocator::OdpElement {
+                text_range: None,
+                action: None,
                 element_id: frame.element_id.clone(),
                 path: image_path
                     .strip_suffix("/draw:image[1]")
@@ -11204,6 +11282,8 @@ fn push_text_box(
             part: CONTENT_PART.to_owned(),
             mapping,
             locator: SourceLocator::OdpElement {
+                text_range: None,
+                action: None,
                 element_id: frame.element_id.clone(),
                 path,
                 row: None,

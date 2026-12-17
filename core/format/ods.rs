@@ -66,6 +66,7 @@ struct RowState {
 
 #[derive(Debug)]
 struct CellState {
+    action: Option<crate::model::PptxAction>,
     depth: usize,
     source_index: u32,
     first_column: u32,
@@ -86,6 +87,7 @@ struct CellState {
 
 #[derive(Debug)]
 struct CellTemplate {
+    action: Option<crate::model::PptxAction>,
     source_index: u32,
     first_column: u32,
     repeat: u32,
@@ -1574,6 +1576,7 @@ fn push_ods_images(
                 part: CONTENT_PART.to_owned(),
                 mapping: MappingQuality::Exact,
                 locator: SourceLocator::Ods {
+                    action: None,
                     kind: "element",
                     table_name: frame.table_name,
                     row: None,
@@ -4094,6 +4097,7 @@ fn ods_chart_source(
         part: chart.source_part.clone(),
         mapping,
         locator: SourceLocator::Ods {
+            action: None,
             kind: "element",
             table_name: frame.table_name.clone(),
             row: series.and_then(|index| u32::try_from(index).ok()),
@@ -5045,6 +5049,9 @@ fn parse_content_xml_with_styles(
                                 dimension_error(CONTENT_PART, "source cell count overflow")
                             })?;
                         let state = CellState {
+                            action: optional_attribute(&attributes, "formula", CONTENT_PART)?
+                                .as_deref()
+                                .and_then(super::formula_cell_link),
                             depth,
                             source_index,
                             first_column,
@@ -5131,6 +5138,17 @@ fn parse_content_xml_with_styles(
                             })?;
                         if !empty {
                             covered_cell_depth = Some(depth);
+                        }
+                    }
+                    "a" => {
+                        if let Some(current_cell) = cell
+                            .as_mut()
+                            .filter(|cell| cell.paragraph_depth.is_some() && cell.action.is_none())
+                        {
+                            current_cell.action =
+                                optional_attribute(&attributes, "href", CONTENT_PART)?
+                                    .as_deref()
+                                    .and_then(super::cell_link);
                         }
                     }
                     "p" => {
@@ -5379,6 +5397,7 @@ fn finish_cell(
     };
 
     Ok(CellTemplate {
+        action: cell.action,
         source_index: cell.source_index,
         first_column: cell.first_column,
         repeat: cell.repeat,
@@ -5482,7 +5501,12 @@ fn finish_row(
         })?;
         reserve_materialized_text_bytes(
             materialized_text_bytes,
-            text.len(),
+            text.len().saturating_add(
+                cell.action
+                    .as_ref()
+                    .and_then(|action| action.target.as_ref())
+                    .map_or(0, String::len),
+            ),
             copies,
             materialized_text_limit,
             CONTENT_PART,
@@ -6000,6 +6024,7 @@ fn push_ods_conditional_bar(
             part: CONTENT_PART.to_owned(),
             mapping: MappingQuality::Derived,
             locator: SourceLocator::Ods {
+                action: None,
                 kind: "cell",
                 table_name: cell.table_name.clone(),
                 row: Some(cell.row),
@@ -6054,6 +6079,7 @@ fn push_ods_conditional_icon(
             part: CONTENT_PART.to_owned(),
             mapping: MappingQuality::Derived,
             locator: SourceLocator::Ods {
+                action: None,
                 kind: "cell",
                 table_name: cell.table_name.clone(),
                 row: Some(cell.row),
@@ -6177,6 +6203,7 @@ fn push_cell(
                 MappingQuality::Exact
             },
             locator: SourceLocator::Ods {
+                action: cell.action.clone(),
                 kind: "cell",
                 table_name: table.name.clone(),
                 row: Some(logical_row),
@@ -6379,6 +6406,44 @@ mod tests {
     use crate::format::odf_chart::{OdfDataLabelNumber, OdfLabelPosition, OdfLegendPosition};
     use crate::limits::Limits;
     use crate::model::{Geometry, MappingQuality, ObjectKind, SourceLocator, UnitKind, Visual};
+
+    #[test]
+    fn real_ods_cell_links_survive_scene_encoding() {
+        let package = crate::package::Package::open(
+            include_bytes!("../../tests/fixtures/cell-links.ods"),
+            Limits::default(),
+        )
+        .unwrap();
+        for document in [
+            super::parse(&package).unwrap(),
+            super::parse_flat(
+                include_bytes!("../../tests/fixtures/cell-links.fods"),
+                Limits::default(),
+            )
+            .unwrap(),
+        ] {
+            let actions: Vec<_> = document
+                .objects
+                .iter()
+                .filter_map(|object| match &object.source.locator {
+                    crate::model::SourceLocator::Ods { action, .. } => action.as_ref(),
+                    _ => None,
+                })
+                .collect();
+            let scene = crate::protocol::encode(&document).unwrap();
+            assert!(scene.windows(11).any(|w| w == b"clickTarget"));
+            assert_eq!(
+                actions[0].target.as_deref(),
+                Some("https://example.org/guide")
+            );
+            assert_eq!(actions[1].action.as_deref(), Some("cell"));
+            assert_eq!(actions[1].target.as_deref(), Some("Last Page!B2"));
+            assert_eq!(
+                actions[2].target.as_deref(),
+                Some("https://example.org/help")
+            );
+        }
+    }
 
     #[test]
     fn supplied_date_styles_are_right_aligned() {

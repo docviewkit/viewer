@@ -987,6 +987,9 @@ fn parse_story_xml(
     let mut skipped_metadata_depth = None;
     let mut active_deleted_changes = HashSet::new();
     let mut paragraph = None;
+    let mut links = HashMap::<u32, Vec<page_fields::TextLink>>::new();
+    let mut bookmarks = HashMap::new();
+    let mut active_link = None;
     let mut paragraph_count = 0_u32;
     let mut page_number_starts = Vec::<(u32, u32)>::new();
     let mut notes = Vec::<NoteState>::new();
@@ -2048,6 +2051,18 @@ fn parse_story_xml(
                     }
                 } else if let Some(current) = paragraph.as_mut() {
                     match local {
+                        "a" if !empty && active_link.is_none() => {
+                            if let Some(target) = optional_attribute(&attributes, "href", CONTENT_PART)?
+                                .filter(|href| !href.is_empty() && href.len() <= 2048)
+                            {
+                                active_link = Some((depth, current.index, target, current.text.chars().count() as u32));
+                            }
+                        }
+                        "bookmark" | "bookmark-start" | "reference-mark-start" => {
+                            if let Some(name) = optional_attribute(&attributes, "name", CONTENT_PART)? {
+                                bookmarks.insert(name, current.index);
+                            }
+                        }
                         "span" => {
                             let style_name = optional_attribute(
                                 &attributes,
@@ -2111,6 +2126,15 @@ fn parse_story_xml(
                 depth = depth.saturating_sub(1);
                 let local = local_name(name);
 
+                if local == "a" && active_link.as_ref().is_some_and(|link| link.0 == depth)
+                    && let Some((_, index, target, start)) = active_link.take()
+                    && let Some(current) = paragraph.as_ref().filter(|p| p.index == index)
+                {
+                    let end = current.text.chars().count() as u32;
+                    if start < end {
+                        links.entry(index).or_default().push(page_fields::TextLink { target, start, end });
+                    }
+                }
                 if page_field_depth == Some(depth) {
                     let slot = page_field_slot.take();
                     page_field_depth = None;
@@ -2711,6 +2735,14 @@ fn parse_story_xml(
     if story.is_none() {
         resolve_odf_page_fields(&mut objects, page_count, &page_number_starts);
     }
+    page_fields::resolve_text_links(&mut objects, &bookmarks, &links, limits.max_document_objects, |object| {
+        // Body paragraph segments retain the logical paragraph index in z even across soft page breaks.
+        match &object.source.locator {
+            SourceLocator::Odt { kind: "text-range", path, .. }
+                if path.starts_with("/office:document-content/office:body/office:text/text:p[") => u32::try_from(object.z).ok(),
+            _ => None,
+        }
+    });
     Ok(ParsedContent {
         materialized_image_bytes,
         units,
@@ -2911,7 +2943,7 @@ fn push_master_stories(
                 parent_stable_id: None, kind: ObjectKind::Shape, unit_index,
                 bounds: Rect { x, y, width, height }, z: numeric_id as i32, text: None,
                 source: SourceRef { part: STYLES_PART.to_owned(), mapping: MappingQuality::Derived,
-                    locator: SourceLocator::Odt { kind: "element", element_id: None,
+                    locator: SourceLocator::Odt { action: None, kind: "element", element_id: None,
                         path: format!("/office:document-styles/office:automatic-styles/style:page-layout[@style:name='{}']/style:{}-style/style:header-footer-properties",
                             styles.master_pages[master_name].page_layout.as_deref().unwrap_or(""), if is_header { "header" } else { "footer" }),
                         row: None, column: None, text_range: None } }, visual,
@@ -2984,6 +3016,7 @@ fn push_master_stories(
                     part: STYLES_PART.to_owned(),
                     mapping: MappingQuality::Derived,
                     locator: SourceLocator::Odt {
+                        action: None,
                         kind: "text-range",
                         element_id: None,
                         path: format!(
@@ -3344,6 +3377,7 @@ fn finish_frame(
             part: CONTENT_PART.to_owned(),
             mapping,
             locator: SourceLocator::Odt {
+                action: None,
                 kind: "element",
                 element_id: frame.element_id.clone(),
                 path: path.clone(),
@@ -3395,6 +3429,7 @@ fn finish_frame(
                     .map_or_else(|| CONTENT_PART.to_owned(), |math| math.source_part.clone()),
                 mapping,
                 locator: SourceLocator::Odt {
+                    action: None,
                     kind: "text-range",
                     element_id: frame.element_id,
                     path: if frame.math.is_some() {
@@ -4119,6 +4154,7 @@ fn push_odt_chart_text(
             part: chart.source_part.clone(),
             mapping,
             locator: SourceLocator::Odt {
+                action: None,
                 kind: "element",
                 element_id: element_id.map(str::to_owned),
                 path: format!(
@@ -4192,6 +4228,7 @@ fn push_odt_chart_shape(
             part: chart.source_part.clone(),
             mapping,
             locator: SourceLocator::Odt {
+                action: None,
                 kind: "element",
                 element_id: element_id.map(str::to_owned),
                 path: format!(
@@ -4621,6 +4658,7 @@ fn finish_shape(
                 MappingQuality::Derived
             },
             locator: SourceLocator::Odt {
+                action: None,
                 kind: "element",
                 element_id: shape.element_id.clone(),
                 path: path.clone(),
@@ -4662,6 +4700,7 @@ fn finish_shape(
                 part: part.to_owned(),
                 mapping: MappingQuality::Derived,
                 locator: SourceLocator::Odt {
+                    action: None,
                     kind: "text-range",
                     element_id: shape.element_id,
                     path,
@@ -4991,6 +5030,7 @@ fn append_page_backgrounds(
                 part: STYLES_PART.to_owned(),
                 mapping: MappingQuality::Derived,
                 locator: SourceLocator::Odt {
+                    action: None,
                     kind: "element",
                     element_id: None,
                     row: None,
@@ -6846,6 +6886,7 @@ fn start_table_fragment(
             part: CONTENT_PART.to_owned(),
             mapping: MappingQuality::Derived,
             locator: SourceLocator::Odt {
+                action: None,
                 kind: "element",
                 element_id: table.element_id.clone(),
                 path: table_path.to_owned(),
@@ -6956,6 +6997,7 @@ fn push_table_cell(
                 MappingQuality::Exact
             },
             locator: SourceLocator::Odt {
+                action: None,
                 kind: "table-cell",
                 element_id: cell.element_id.clone(),
                 path,
@@ -7112,6 +7154,7 @@ fn push_table_cell_images(
             part: CONTENT_PART.to_owned(),
             mapping: MappingQuality::Exact,
             locator: SourceLocator::Odt {
+                action: None,
                 kind: "table-cell",
                 element_id: cell.element_id.clone(),
                 path: format!(
@@ -7709,6 +7752,7 @@ fn push_paragraph_segment(
                 MappingQuality::Derived
             },
             locator: SourceLocator::Odt {
+                action: None,
                 kind: "text-range",
                 element_id: paragraph.element_id,
                 path,
@@ -9196,6 +9240,7 @@ mod tests {
         assert_eq!(
             parsed.objects[2].source.locator,
             SourceLocator::Odt {
+                action: None,
                 kind: "table-cell",
                 element_id: Some("a1".to_owned()),
                 path: "/office:document-content/office:body/office:text/table:table[1]/table:table-row[1]/table:table-cell[1]".to_owned(),
@@ -9795,6 +9840,31 @@ mod tests {
             "regular-polygon must paint a pentagon path: {:?}",
             parsed.objects
         );
+    }
+
+    #[test]
+    fn odt_hyperlinks_preserve_ranges_and_bookmarks() {
+        let bytes = crate::format::presentation_image::stored_zip(&[
+            ("mimetype", b"application/vnd.oasis.opendocument.text"),
+            ("styles.xml", br#"<office:document-styles xmlns:office="office"/>"#),
+            ("content.xml", br##"<office:document-content xmlns:office="office" xmlns:text="text" xmlns:xlink="http://www.w3.org/1999/xlink">
+            <office:body><office:text>
+            <text:p>Before <text:a xlink:href="https://example.org/test">Web</text:a></text:p>
+            <text:p><text:a xlink:href="#chapter">Jump</text:a></text:p>
+            <text:p><text:bookmark-start text:name="chapter"/>Target</text:p>
+            </office:text></office:body></office:document-content>"##),
+        ]);
+        let package = Package::open(&bytes, Limits::default()).unwrap();
+        let document = super::parse(&package).unwrap();
+        assert!(document.objects.iter().any(|o| matches!(&o.source.locator,
+            SourceLocator::Odt { text_range: Some((7, 10)), action: Some(a), .. }
+                if a.target.as_deref() == Some("https://example.org/test")
+        )));
+        let target = document.objects.iter().find(|o| o.text.as_deref() == Some("Target")).unwrap();
+        assert!(document.objects.iter().any(|o| matches!(&o.source.locator,
+            SourceLocator::Odt { action: Some(a), .. }
+                if a.action.as_deref() == Some("reveal") && a.target.as_ref() == Some(&target.stable_id)
+        )));
     }
 
     #[test]

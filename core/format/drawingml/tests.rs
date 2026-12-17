@@ -322,7 +322,7 @@ mod tests {
         let mut objects = Vec::new();
         super::push_spreadsheet_chart(chart, bounds, &crate::model::SourceRef {
             part: "xl/charts/chart1.xml".into(), mapping: crate::model::MappingQuality::Exact,
-            locator: crate::model::SourceLocator::Flat { kind: "chart", index: None, row: None, column: None, text_range: None },
+            locator: crate::model::SourceLocator::Flat { action: None, kind: "chart", index: None, row: None, column: None, text_range: None },
         }, 0, 100000, &mut objects, &mut Vec::new()).unwrap();
         let lines = objects.iter().filter_map(|object| {
             let Visual::AdvancedEffect { visual, .. } = &object.visual else { return None; };
@@ -440,6 +440,7 @@ mod tests {
                 part: "xl/charts/chart1.xml".into(),
                 mapping: crate::model::MappingQuality::Exact,
                 locator: crate::model::SourceLocator::Flat {
+                    action: None,
                     kind: "chart",
                     index: None,
                     row: None,
@@ -1107,6 +1108,7 @@ mod tests {
                 part: "xl/charts/chart17.xml".into(),
                 mapping: crate::model::MappingQuality::Exact,
                 locator: crate::model::SourceLocator::Flat {
+                    action: None,
                     kind: "chart",
                     index: None,
                     row: None,

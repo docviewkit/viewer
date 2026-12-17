@@ -143,3 +143,225 @@ fn page_fields_keep_literal_glyphs_runs_and_utf16_line_starts() {
     };
     assert_eq!(runs, [run("🖋\u{E000}xiv", false), run("/31\u{E001}", true)]);
 }
+
+use crate::model::{ObjectKind, PptxAction, SourceLocator};
+use std::collections::HashMap;
+
+#[derive(Clone, Debug)]
+pub(super) struct TextLink {
+    pub target: String,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// Both WordprocessingML and RTF store cached results separately from HYPERLINK instructions.
+#[cfg(any(feature = "native-formats", feature = "legacy-office-formats"))]
+pub(super) fn hyperlink_field(instruction: &str) -> Option<String> {
+    let (kind, argument) = instruction.trim().split_once(char::is_whitespace)?;
+    if !kind.eq_ignore_ascii_case("HYPERLINK") {
+        return None;
+    }
+    let argument = argument.trim_start();
+    let local = argument.starts_with("\\l ") || argument.starts_with("\\L ");
+    let argument = if local {
+        argument[2..].trim_start()
+    } else {
+        argument
+    };
+    let target = if let Some(quoted) = argument.strip_prefix('"') {
+        quoted.split_once('"')?.0
+    } else {
+        argument.split_whitespace().next()?
+    };
+    (!target.is_empty() && target.len() <= 2048).then(|| {
+        if local {
+            format!("#{target}")
+        } else {
+            target.to_owned()
+        }
+    })
+}
+
+/// Keep link ranges in the original paragraph's Unicode scalar coordinates. Multiple
+/// ranges share the rendered paragraph; non-painting children carry only the hit data.
+pub(super) fn resolve_text_links(
+    objects: &mut Vec<Object>,
+    bookmarks: &HashMap<String, u32>,
+    links: &HashMap<u32, Vec<TextLink>>,
+    limit: usize,
+    paragraph: impl Fn(&Object) -> Option<u32>,
+) {
+    if links.is_empty() {
+        return;
+    }
+    let mut destinations = HashMap::new();
+    let mut fragments = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        if object.kind != ObjectKind::Paragraph {
+            continue;
+        }
+        if let Some(key) = paragraph(object) {
+            destinations.entry(key).or_insert(index);
+            if let Some(spans) = links.get(&key) {
+                fragments.push((index, spans));
+            }
+        }
+    }
+    for (index, spans) in fragments {
+        let (from, to) = match &objects[index].source.locator {
+            SourceLocator::Docx {
+                text_range: Some(range),
+                ..
+            }
+            | SourceLocator::Flat {
+                text_range: Some(range),
+                ..
+            }
+            | SourceLocator::Legacy {
+                text_range: Some(range),
+                ..
+            }
+            | SourceLocator::Odt {
+                text_range: Some(range),
+                ..
+            } => *range,
+            _ => continue,
+        };
+        for link in spans {
+            let start = from.max(link.start);
+            let end = to.min(link.end);
+            if start >= end || link.target.len() > 2048 {
+                continue;
+            }
+            let action = if let Some(name) = link.target.strip_prefix('#') {
+                let Some(&target) = bookmarks.get(name).and_then(|key| destinations.get(key))
+                else {
+                    continue;
+                };
+                PptxAction {
+                    kind: "command".into(),
+                    action: Some("reveal".into()),
+                    target: Some(objects[target].stable_id.clone()),
+                    tooltip: None,
+                }
+            } else {
+                let Some(action) = PptxAction::web(&link.target) else {
+                    continue;
+                };
+                action
+            };
+            let whole = start == from
+                && (end == to
+                    || matches!(objects[index].source.locator, SourceLocator::Legacy { .. })
+                        && objects[index]
+                            .text
+                            .as_ref()
+                            .is_some_and(|text| text.chars().count() == (end - start) as usize));
+            let mut source = objects[index].source.clone();
+            match &mut source.locator {
+                SourceLocator::Docx {
+                    kind,
+                    action: slot,
+                    text_range,
+                    ..
+                }
+                | SourceLocator::Flat {
+                    kind,
+                    action: slot,
+                    text_range,
+                    ..
+                }
+                | SourceLocator::Legacy {
+                    kind,
+                    action: slot,
+                    text_range,
+                    ..
+                }
+                | SourceLocator::Odt {
+                    kind,
+                    action: slot,
+                    text_range,
+                    ..
+                } => {
+                    *slot = Some(action);
+                    if !whole {
+                        *kind = "hyperlink";
+                        *text_range = Some((start, end));
+                    }
+                }
+                _ => continue,
+            }
+            if whole {
+                objects[index].source = source;
+            } else {
+                push_link_region(objects, index, source, limit);
+            }
+        }
+    }
+}
+
+pub(super) fn push_link_region(
+    objects: &mut Vec<Object>,
+    index: usize,
+    source: crate::model::SourceRef,
+    limit: usize,
+) {
+    if objects.len() >= limit {
+        return;
+    }
+    let parent = &objects[index];
+    objects.push(Object {
+        numeric_id: objects.last().map_or(0, |o| o.numeric_id.saturating_add(1)),
+        parent_numeric_id: Some(parent.numeric_id),
+        stable_id: format!("{}:hyperlink:{}", parent.stable_id, objects.len()),
+        parent_stable_id: Some(parent.stable_id.clone()),
+        kind: ObjectKind::Shape,
+        unit_index: parent.unit_index,
+        bounds: parent.bounds,
+        z: parent.z.saturating_add(1),
+        text: None,
+        source,
+        visual: Visual::None,
+    });
+}
+
+/// DrawingML and ODF accumulate UTF-8 byte offsets as text is parsed. Convert only
+/// once, after layout, to the scalar offsets used by the scene's source locators.
+#[cfg(any(feature = "native-formats", feature = "odf-formats", feature = "legacy-office-formats"))]
+pub(super) fn attach_run_links(
+    objects: &mut Vec<Object>,
+    index: usize,
+    links: Vec<(usize, usize, PptxAction)>,
+    limit: usize,
+) {
+    if links.is_empty() { return; }
+    let Some(text) = objects.get(index).and_then(|object| object.text.clone()) else { return; };
+    let mut offset = 0;
+    let mut chars = 0;
+    for (start, end, link) in links {
+        let (Some(gap), Some(label)) = (text.get(offset..start), text.get(start..end)) else { continue; };
+        if label.is_empty() { continue; }
+        chars += gap.chars().count() as u32;
+        let from = chars;
+        chars += label.chars().count() as u32;
+        offset = end;
+        let mut source = objects[index].source.clone();
+        let range = Some((from, chars));
+        match &mut source.locator {
+            SourceLocator::OdpElement { action, text_range, .. } => {
+                *action = Some(link);
+                *text_range = range;
+            }
+            SourceLocator::PptxShape { metadata, text_range, .. } => {
+                metadata.click_action = Some(link);
+                *text_range = range;
+            }
+            _ => continue,
+        }
+        if start == 0 && end == text.len() {
+            objects[index].source = source;
+        } else {
+            push_link_region(objects, index, source, limit);
+        }
+    }
+}

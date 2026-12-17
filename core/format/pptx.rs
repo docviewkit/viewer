@@ -771,8 +771,21 @@ fn drawingml_action(
     })
 }
 
+fn run_link(
+    attributes: &[XmlAttribute<'_>],
+    relationships: &HashMap<&str, &Relationship>,
+    part: &str,
+    start: usize,
+) -> Option<(usize, PptxAction)> {
+    let link = drawingml_action(attributes, relationships, part).ok()?;
+    (matches!(link.kind.as_str(), "hyperlink" | "slide") && link.target.as_ref()?.len() <= 2048)
+        .then_some((start, link))
+}
+
 #[derive(Debug)]
 struct ShapeState {
+    pending_link: Option<(usize, PptxAction)>,
+    links: Vec<(usize, usize, PptxAction)>,
     depth: usize,
     is_connector: bool,
     shape_id: Option<u32>,
@@ -913,6 +926,8 @@ impl ShapeState {
         Self {
             depth,
             is_connector,
+            pending_link: None,
+            links: Vec::new(),
             shape_id: None,
             metadata: PptxObjectMetadata::default(),
             non_visual_depth: None,
@@ -2425,6 +2440,8 @@ impl TableCellRunDefaults {
 
 #[derive(Debug)]
 struct TableCellState {
+    pending_link: Option<(usize, PptxAction)>,
+    links: Vec<(usize, usize, PptxAction)>,
     depth: usize,
     text: String,
     collecting_text: bool,
@@ -6910,6 +6927,7 @@ fn parse_presentation_part(
                             )?;
                         }
                         "hlinkClick" if current.run_properties_depth.is_some() => {
+                            current.pending_link = run_link(&attributes, &relationship_map, part, current.text.len());
                             if let Some(run) = current.run.as_mut() {
                                 run.color = theme.color("hlink").unwrap_or(0x0563_c1ff);
                                 run.underline = true;
@@ -7497,6 +7515,8 @@ fn parse_presentation_part(
                             let east_asian_line_breaks = base_run.east_asian_line_breaks;
                             let capitalization = base_run.capitalization;
                             current.cell = Some(TableCellState {
+                                pending_link: None,
+                                links: Vec::new(),
                                 depth,
                                 text: String::new(),
                                 collecting_text: false,
@@ -7780,6 +7800,7 @@ fn parse_presentation_part(
                                 .is_some_and(|cell| cell.run_properties_depth.is_some()) =>
                         {
                             if let Some(cell) = current.cell.as_mut() && let Some(run) = cell.run.as_mut() {
+                                cell.pending_link = run_link(&attributes, &relationship_map, part, cell.text.len());
                                 run.color = theme.color("hlink").unwrap_or(0x0563_c1ff);
                                 cell.run_style.font_color = Some(run.color);
                                 run.underline = true;
@@ -8495,6 +8516,9 @@ fn parse_presentation_part(
                     if matches!(local, "r" | "fld" | "br")
                         && current.run.as_ref().is_some_and(|run| run.depth == depth)
                     {
+                        if let Some((start, action)) = current.pending_link.take() {
+                            current.links.push((start, current.text.len(), action));
+                        }
                         let run = current.run.take().ok_or_else(|| {
                             format_error(part, "text run parser state ended unexpectedly")
                         })?;
@@ -8799,6 +8823,9 @@ fn parse_presentation_part(
                         } else if matches!(local, "r" | "fld")
                             && cell.run.as_ref().is_some_and(|run| run.depth == depth)
                         {
+                            if let Some((start, action)) = cell.pending_link.take() {
+                                cell.links.push((start, cell.text.len(), action));
+                            }
                             let run = cell.run.take().ok_or_else(|| {
                                 format_error(part, "table-cell text run parser state ended unexpectedly")
                             })?;
@@ -11617,6 +11644,7 @@ fn push_graphic_frame(
                     },
                     visual,
                 });
+                super::page_fields::attach_run_links(&mut state.objects, numeric_id as usize, cell.links, object_limit);
             }
         }
         for (key, border) in table_borders {
@@ -17080,6 +17108,7 @@ fn push_shape(
     } else {
         state.objects.push(object);
     }
+    super::page_fields::attach_run_links(&mut state.objects, numeric_id as usize, shape.links, object_limit);
     if let Some((width, height, children)) = math_layout {
         let x = math_region.x
             + match shape.align {

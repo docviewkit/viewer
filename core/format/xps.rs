@@ -74,6 +74,7 @@ pub(crate) struct PreparedXps {
     diagnostics: Vec<Diagnostic>,
     sequence_part: String,
     page_parts: Vec<String>,
+    destinations: HashMap<String, usize>,
     page_dimensions: Vec<std::sync::OnceLock<(f32, f32)>>,
     limits: Limits,
 }
@@ -158,7 +159,11 @@ fn prepare_impl(
             sequence_part = part;
         }
     }
-    let page_parts = collect_page_parts(&package, &sequence_part, &mut diagnostics)?;
+    let mut destinations = HashMap::new();
+    let page_parts = collect_page_parts(&package, &sequence_part, &mut diagnostics, &mut destinations)?;
+    for (index, part) in page_parts.iter().enumerate() {
+        destinations.entry(part.clone()).or_insert(index);
+    }
     Ok(Some(PreparedXps {
         cache: package.cache(),
         diagnostics,
@@ -171,6 +176,7 @@ fn prepare_impl(
             .map(|_| std::sync::OnceLock::new())
             .collect(),
         page_parts,
+        destinations,
         limits,
     }))
 }
@@ -225,6 +231,7 @@ fn collect_page_parts(
     package: &Package<'_>,
     sequence_part: &str,
     diagnostics: &mut Vec<Diagnostic>,
+    destinations: &mut HashMap<String, usize>,
 ) -> Result<Vec<String>, Diagnostic> {
     let sequence = parse_part(package, sequence_part)?;
     if !matches!(
@@ -417,6 +424,18 @@ fn collect_page_parts(
                 continue;
             }
             let source = required_attribute(page, "Source", &document_part)?;
+            for target in page.children.iter()
+                .filter(|child| child.local_name() == "PageContent.LinkTargets")
+                .flat_map(|list| &list.children)
+                .filter(|child| child.local_name() == "LinkTarget")
+            {
+                if let Some(name) = target.attribute("Name")
+                    && !name.is_empty() && name.len() <= 2048
+                    && destinations.len() < package.limits().max_document_objects
+                {
+                    destinations.entry(format!("#{name}")).or_insert(page_parts.len());
+                }
+            }
             page_parts.push(resolve_part(&document_part, source)?);
         }
     }
@@ -449,6 +468,7 @@ impl PreparedXps {
             &self.sequence_part,
             &self.page_parts,
             &self.page_dimensions,
+            &self.destinations,
             selected_unit,
             emitted_fonts,
         )?;
@@ -466,6 +486,7 @@ fn parse(
     sequence_part: &str,
     page_parts: &[String],
     page_dimensions: &[std::sync::OnceLock<(f32, f32)>],
+    destinations: &HashMap<String, usize>,
     selected_unit: Option<usize>,
     emitted_fonts: &HashSet<String>,
 ) -> Result<(Document, HashSet<String>), Diagnostic> {
@@ -544,6 +565,7 @@ fn parse(
             package,
             content_types: &content_types,
             page_part,
+            destinations,
             unit_index,
             page_bounds: Rect {
                 x: 0.0,
@@ -564,6 +586,7 @@ fn parse(
         let page = page.as_ref().unwrap();
         context.collect_resources(page, page_part)?;
         context.render_children(page, None, "FixedPage")?;
+
     }
     if document.units.is_empty() {
         return Err(format_error(
@@ -587,6 +610,7 @@ struct PageContext<'a, 'b> {
     package: &'a Package<'a>,
     content_types: &'b super::ContentTypes,
     page_part: &'b str,
+    destinations: &'b HashMap<String, usize>,
     unit_index: u32,
     page_bounds: Rect,
     resources: HashMap<String, Node>,
@@ -680,6 +704,25 @@ impl PageContext<'_, '_> {
                 Ok(())
             }
         };
+        if let Some(uri) = node.attribute("FixedPage.NavigateUri").or_else(|| node.attribute("NavigateUri"))
+            && uri.len() <= 2048
+            && let Some(link) = crate::model::PptxAction::web(uri).or_else(|| {
+                let part = if uri.starts_with('#') {
+                    uri.to_owned()
+                } else {
+                    let path = uri.split('#').next()?;
+                    if path.contains(':') { return None; }
+                    resolve_part(self.page_part, path).ok()?
+                };
+                self.destinations.get(&part).copied().map(crate::model::PptxAction::navigate)
+            })
+        {
+            for object in &mut self.objects[start..] {
+                if object.kind != ObjectKind::Group && let SourceLocator::Xps { action, .. } = &mut object.source.locator {
+                    action.get_or_insert_with(|| link.clone());
+                }
+            }
+        }
         if let Err(mut error) = result {
             if error.code != DiagnosticCode::FormatInvalid {
                 return Err(error);
@@ -1611,6 +1654,7 @@ impl PageContext<'_, '_> {
                 part: self.page_part.to_owned(),
                 mapping: MappingQuality::Exact,
                 locator: SourceLocator::Xps {
+                    action: None,
                     kind: source_kind,
                     path: path.to_owned(),
                 },

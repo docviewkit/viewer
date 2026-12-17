@@ -23,6 +23,7 @@ use crate::package::Package;
 use crate::protocol::MAX_RICH_TEXT_RUNS;
 use crate::xml::{XmlEvent, parse_xml};
 
+use super::page_fields;
 use super::drawingml::{Chart, ChartDataLabel, ChartFill, ChartKind, ChartSeries};
 use super::{
     diamond_geometry, polygon_geometry as ppt_polygon_geometry,
@@ -2602,6 +2603,8 @@ struct FibInfo {
     plcf_bte_chpx: Option<(usize, usize)>,
     plcf_bte_papx: Option<(usize, usize)>,
     sttbf_ffn: Option<(usize, usize)>,
+    bookmark_names: Option<(usize, usize)>,
+    bookmark_starts: Option<(usize, usize)>,
     dop: Option<(usize, usize)>,
     clx: Option<(usize, usize)>,
     plcf_spa_mom: Option<(usize, usize)>,
@@ -3832,6 +3835,7 @@ fn parse_doc(
         };
         parse_contiguous_doc_text(&word, fib, &formatting, &mut collector)?;
     }
+    let mut links = std::mem::take(&mut collector.links);
     let (mut paragraphs, mut controls_omitted) = collector.finish()?;
     let footnote_paragraphs = if fib.ccp_ftn > 0 {
         let (paragraphs, omitted) = footnote_collector.finish()?;
@@ -4056,6 +4060,43 @@ fn parse_doc(
         .in_part(DOC_STREAM),
     );
 
+    let mut bookmarks = HashMap::new();
+    if !links.is_empty() {
+        for paragraph in &paragraphs {
+            if let Some(spans) = links.get_mut(&paragraph.cp_start)
+                && let Some(prefix) = &paragraph.list_prefix
+            {
+                let offset = prefix.chars().count() as u32;
+                for span in spans {
+                    span.start = span.start.saturating_add(offset);
+                    span.end = span.end.saturating_add(offset);
+                }
+            }
+        }
+        if let (Some(table), Some(names), Some(starts)) = (doc_table.as_deref(), fib.bookmark_names, fib.bookmark_starts)
+            && let (Ok(names), Ok(starts)) = (table_range(table, names, "DOC bookmark names"), table_range(table, starts, "DOC bookmark starts"))
+            && names.starts_with(&[0xff, 0xff]) && names.len() >= 6
+        {
+            let count = u16::from_le_bytes([names[2], names[3]]) as usize;
+            let extra = u16::from_le_bytes([names[4], names[5]]) as usize;
+            let mut cursor = 6;
+            for i in 0..count.min(limits.max_document_objects) {
+                let Ok(len) = read_u16(names, cursor, DOC_STREAM) else { break };
+                cursor += 2;
+                let end = cursor + usize::from(len) * 2;
+                let Some(bytes) = names.get(cursor..end) else { break };
+                cursor = end + extra;
+                let Ok(cp) = read_u32(starts, i * 4, DOC_STREAM) else { break };
+                let key = paragraphs.partition_point(|paragraph| paragraph.cp_end <= cp);
+                if let Some(paragraph) = paragraphs.get(key)
+                    && cp >= paragraph.cp_start && bytes.len() <= 4096
+                    && let Ok(name) = decode_ppt_utf16(bytes)
+                {
+                    bookmarks.insert(name, paragraph.cp_start);
+                }
+            }
+        }
+    }
     let document = layout_doc(
         paragraphs,
         footnotes,
@@ -4071,6 +4112,12 @@ fn parse_doc(
         document,
         object_limit: limits.max_document_objects,
     };
+    page_fields::resolve_text_links(&mut scene.objects, &bookmarks, &links, limits.max_document_objects, |object| {
+        match object.source.locator {
+            SourceLocator::Legacy { kind: "paragraph", text_range: Some((start, _)), .. } => Some(start),
+            _ => None,
+        }
+    });
     render_doc_headers(&mut scene, &sections, &inline_images, font_metrics)?;
     Ok(scene.finish())
 }
@@ -4980,6 +5027,8 @@ fn parse_fib(word: &[u8]) -> Result<FibInfo, Diagnostic> {
             .then(|| fib_fc_lcb_pair(word, cursor, 15))
             .transpose()?
             .flatten(),
+        bookmark_names: (pair_count > 21).then(|| fib_fc_lcb_pair(word, cursor, 21)).transpose()?.flatten(),
+        bookmark_starts: (pair_count > 22).then(|| fib_fc_lcb_pair(word, cursor, 22)).transpose()?.flatten(),
         dop: (pair_count > 31)
             .then(|| fib_fc_lcb_pair(word, cursor, 31))
             .transpose()?
@@ -8295,7 +8344,8 @@ struct ParagraphCollector {
     current_section_break: bool,
     pending_page_break: bool,
     current_picture_anchor: Option<DocPictureAnchor>,
-    field_results: Vec<bool>,
+    field_results: Vec<(String, Option<(u32, u32)>)>,
+    links: HashMap<u32, Vec<page_fields::TextLink>>,
     current_start: Option<usize>,
     current_end: usize,
     current_offset: Option<usize>,
@@ -8321,6 +8371,7 @@ impl ParagraphCollector {
             pending_page_break: false,
             current_picture_anchor: None,
             field_results: Vec::new(),
+            links: HashMap::new(),
             current_start: None,
             current_end: 0,
             current_offset: None,
@@ -8468,19 +8519,31 @@ impl ParagraphCollector {
                 self.field_results
                     .try_reserve(1)
                     .map_err(|_| allocation_error("DOC field stack"))?;
-                self.field_results.push(false);
+                self.field_results.push((String::new(), None));
                 self.controls_omitted = true;
                 Ok(())
             }
             '\u{14}' => {
-                if let Some(result) = self.field_results.last_mut() {
-                    *result = true;
+                if let Some((instruction, result)) = self.field_results.last_mut() {
+                    let key = paragraph.cp_start as u32;
+                    let start = if instruction.is_empty() { 0 } else { self.current.chars().count() as u32 };
+                    *result = Some((key, start));
                 }
                 self.controls_omitted = true;
                 Ok(())
             }
             '\u{15}' => {
-                self.field_results.pop();
+                if let Some((instruction, Some((key, start)))) = self.field_results.pop()
+                    && key == paragraph.cp_start as u32
+                    && let Some(target) = page_fields::hyperlink_field(&instruction)
+                {
+                    let end = self.current.chars().count() as u32;
+                    if start < end {
+                        self.links.entry(key).or_default().push(page_fields::TextLink {
+                            target, start: key.saturating_add(start), end: key.saturating_add(end),
+                        });
+                    }
+                }
                 self.controls_omitted = true;
                 Ok(())
             }
@@ -8535,6 +8598,11 @@ impl ParagraphCollector {
                 }
             }
             _ => {
+                if let Some((instruction, None)) = self.field_results.last_mut()
+                    && instruction.len() < 4096
+                {
+                    instruction.push(character);
+                }
                 self.controls_omitted = true;
                 Ok(())
             }
@@ -8542,7 +8610,7 @@ impl ParagraphCollector {
     }
 
     fn field_text_visible(&self) -> bool {
-        self.field_results.iter().all(|result| *result)
+        self.field_results.iter().all(|(_, result)| result.is_some())
     }
 
     fn append(
@@ -10335,7 +10403,71 @@ struct NativeChart {
     record_offset: u32,
 }
 
+/// BIFF8 HLINK. Ignore unsupported monikers and malformed optional payloads.
+fn biff_cell_link(data: &[u8]) -> Option<((u32, u32), crate::model::PptxAction)> {
+    let row = u32::from(u16::from_le_bytes(data.get(..2)?.try_into().ok()?));
+    let column = u32::from(u16::from_le_bytes(data.get(4..6)?.try_into().ok()?));
+    if data.get(8..24)?
+        != [
+            0xd0, 0xc9, 0xea, 0x79, 0xf9, 0xba, 0xce, 0x11, 0x8c, 0x82, 0, 0xaa, 0, 0x4b, 0xa9,
+            0x0b,
+        ]
+        || data.get(24..28)? != 2_u32.to_le_bytes()
+    {
+        return None;
+    }
+    let flags = u32::from_le_bytes(data.get(28..32)?.try_into().ok()?);
+    let mut rest = data.get(32..)?;
+    fn read_string(rest: &mut &[u8], byte_count: bool) -> Option<String> {
+        let length = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let size = if byte_count {
+            length
+        } else {
+            length.checked_mul(2)?
+        };
+        if size % 2 != 0 {
+            return None;
+        }
+        let (bytes, tail) = rest.get(4..)?.split_at_checked(size)?;
+        *rest = tail;
+        let chars = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|value| *value != 0)
+            .collect::<Vec<_>>();
+        String::from_utf16(&chars).ok()
+    }
+    if flags & 0x10 != 0 {
+        read_string(&mut rest, false)?;
+    }
+    if flags & 0x80 != 0 {
+        read_string(&mut rest, false)?;
+    }
+    let mut target = String::new();
+    if flags & 1 != 0 {
+        let moniker = flags & 0x100 == 0;
+        if moniker {
+            if rest.get(..16)?
+                != [
+                    0xe0, 0xc9, 0xea, 0x79, 0xf9, 0xba, 0xce, 0x11, 0x8c, 0x82, 0, 0xaa, 0, 0x4b,
+                    0xa9, 0x0b,
+                ]
+            {
+                return None;
+            }
+            rest = rest.get(16..)?;
+        }
+        target = read_string(&mut rest, moniker)?;
+    }
+    if flags & 8 != 0 {
+        target.push('#');
+        target.push_str(&read_string(&mut rest, false)?);
+    }
+    Some(((row, column), super::cell_link(&target)?))
+}
+
 struct NativeSheet {
+    links: HashMap<(u32, u32), crate::model::PptxAction>,
     tab_color: Option<u32>,
     charts: Vec<NativeChart>,
     cells: Vec<NativeCell>,
@@ -10727,6 +10859,7 @@ fn parse_biff_sheet(
         ));
     }
     let mut tab_color = None;
+    let mut links = HashMap::new();
     let mut cells = Vec::new();
     let mut coordinates = HashMap::new();
     let mut default_column_width = None;
@@ -10895,6 +11028,13 @@ fn parse_biff_sheet(
             0x000a => {
                 found_eof = true;
                 break;
+            }
+            0x01b8 => {
+                if links.len() < limits.max_relationship_edges
+                    && let Some((cell, action)) = biff_cell_link(record.data)
+                {
+                    links.insert(cell, action);
+                }
             }
             0x00fd => {
                 require_biff_length(record.data, 10, part, "LABELSST")?;
@@ -11260,6 +11400,7 @@ fn parse_biff_sheet(
         }
     }
     Ok(NativeSheet {
+        links,
         tab_color,
         charts,
         cells,
@@ -11385,6 +11526,7 @@ fn materialize_biff_sheet(
     stream_name: &str,
 ) -> Result<(), Diagnostic> {
     let NativeSheet {
+        mut links,
         tab_color,
         charts,
         cells,
@@ -11469,6 +11611,18 @@ fn materialize_biff_sheet(
         let clip_horizontal_overflow = last_column
             .checked_add(1)
             .is_some_and(|column| occupied_cells.contains(&(cell.row, column)));
+        let mut source = legacy_source(
+            "cell",
+            stream_name,
+            Some(cell.record_offset),
+            Some(cell.row),
+            Some(cell.column),
+            Some((0, text_length)),
+            MappingQuality::Exact,
+        );
+        if let SourceLocator::Legacy { action, .. } = &mut source.locator {
+            *action = links.remove(&(cell.row, cell.column));
+        }
         document.push_object(stream_name, |numeric_id| Object {
             numeric_id,
             parent_numeric_id: None,
@@ -11486,15 +11640,7 @@ fn materialize_biff_sheet(
             },
             z: i32::try_from(numeric_id).unwrap_or(i32::MAX),
             text: Some(cell.text.clone()),
-            source: legacy_source(
-                "cell",
-                stream_name,
-                Some(cell.record_offset),
-                Some(cell.row),
-                Some(cell.column),
-                Some((0, text_length)),
-                MappingQuality::Exact,
-            ),
+            source,
             visual: Visual::TextLayout {
                 layout: TextLayout {
                     wrap: false,
@@ -12175,6 +12321,7 @@ struct NativePptDrawing {
     background: bool,
     use_slide_background: bool,
     external_object_id: Option<u32>,
+    hyperlink_id: Option<u32>,
     rotation_degrees: f32,
     flip_horizontal: bool,
 }
@@ -12240,6 +12387,7 @@ struct PptParagraphRun {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PptHyperlinkRange {
+    id: u32,
     begin: usize,
     end: usize,
     visited: bool,
@@ -12264,6 +12412,8 @@ struct PptParseState {
     fonts: HashMap<u16, String>,
     default_character_style: PptCharacterStyle,
     default_text_styles: PptMasterTextStyles,
+    hyperlinks: HashMap<u32, (String, String)>,
+    slide_indices: HashMap<u32, usize>,
     embedded_sounds: HashMap<u32, Vec<u8>>,
     embedded_media_sound_ids: HashMap<u32, u32>,
     embedded_objects: HashMap<u32, Vec<u8>>,
@@ -12342,6 +12492,8 @@ fn parse_ppt(
         fonts: HashMap::new(),
         default_character_style: PptCharacterStyle::default(),
         default_text_styles: HashMap::new(),
+        hyperlinks: HashMap::new(),
+        slide_indices: HashMap::new(),
         embedded_sounds: HashMap::new(),
         embedded_media_sound_ids: HashMap::new(),
         embedded_objects: HashMap::new(),
@@ -13297,7 +13449,34 @@ fn parse_ppt_external_object_list(
     while cursor < list.body_end {
         let record = ppt_record_at(bytes, cursor, list.body_end, state.limits)?;
         consume_ppt_record(&mut state.record_count, state.limits)?;
-        if record.record_type == RT_EXTERNAL_WAV_AUDIO_EMBEDDED
+        if record.record_type == RT_EXTERNAL_HYPERLINK && record.version() == 0x000f {
+            let mut child = record.body_start;
+            let mut id = None;
+            let mut target = String::new();
+            let mut location = String::new();
+            while child < record.body_end {
+                let Ok(atom) = ppt_record_at(bytes, child, record.body_end, state.limits) else { break };
+                consume_ppt_record(&mut state.record_count, state.limits)?;
+                let data = &bytes[atom.body_start..atom.body_end];
+                match atom.record_type {
+                    RT_EXTERNAL_HYPERLINK_ATOM if data.len() == 4 => id = read_u32(data, 0, PPT_STREAM).ok(),
+                    RT_CSTRING if data.len() <= 4096 => {
+                        let Ok(value) = decode_ppt_utf16(data) else { break };
+                        let value = value.trim_end_matches('\0').to_owned();
+                        match atom.instance() {
+                            1 => target = value,
+                            2 | 3 => location = value,
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                child = atom.body_end;
+            }
+            if let Some(id) = id && state.hyperlinks.len() < state.limits.max_document_objects {
+                state.hyperlinks.entry(id).or_insert((target, location));
+            }
+        } else if record.record_type == RT_EXTERNAL_WAV_AUDIO_EMBEDDED
             && record.version() == 0x000f
             && let Some((external_object_id, sound_id)) =
                 parse_ppt_embedded_wav_reference(bytes, record, state.limits)?
@@ -16167,6 +16346,7 @@ fn parse_ppt_shape(
     let mut wordart_vertical = false;
     let mut embedded_table = None;
     let mut external_object_id = None;
+    let mut hyperlink_id = None;
     let mut rotation_degrees = 0.0;
     let mut text_layout = Some(TextLayout {
         inset_left: 9.6,
@@ -16382,6 +16562,15 @@ fn parse_ppt_shape(
             OFFICE_ART_CLIENT_DATA if record.version() == 0x000f => {
                 external_object_id =
                     ppt_external_object_id(bytes, record, limits)?.or(external_object_id);
+                let mut child = record.body_start;
+                while child < record.body_end {
+                    let Ok(info) = ppt_record_at(bytes, child, record.body_end, limits) else { break };
+                    if info.record_type == RT_INTERACTIVE_INFO && info.instance() == 0 {
+                        hyperlink_id = ppt_hyperlink_info(bytes, info, limits).map(|(id, _)| id);
+                        break;
+                    }
+                    child = info.body_end;
+                }
             }
             _ => {}
         }
@@ -16472,6 +16661,7 @@ fn parse_ppt_shape(
                 background,
                 use_slide_background: false,
                 external_object_id,
+                hyperlink_id,
                 rotation_degrees,
                 flip_horizontal: shape_flags & (1 << 6) != 0,
             }),
@@ -16876,6 +17066,7 @@ fn parse_ppt_shape(
                 background,
                 use_slide_background: fill_enabled && fill_type == 9,
                 external_object_id,
+                hyperlink_id,
                 rotation_degrees: if is_wordart { 0.0 } else { rotation_degrees },
                 flip_horizontal: shape_flags & (1 << 6) != 0,
             }
@@ -17474,7 +17665,7 @@ fn parse_live_slide_list(
     let mut text_header_ready = false;
     let mut text_type = None;
     let mut outline_record_offset = None;
-    let mut pending_hyperlink_visited = None;
+    let mut pending_hyperlink = None;
     let mut cursor = slide_list.body_start;
     while cursor < slide_list.body_end {
         let record = ppt_record_at(bytes, cursor, slide_list.body_end, state.limits)?;
@@ -17532,6 +17723,7 @@ fn parse_live_slide_list(
                 persist_ids
                     .try_reserve(1)
                     .map_err(|_| allocation_error("PowerPoint slide persist ids"))?;
+                state.slide_indices.insert(slide_id, state.slides.len());
                 active_slide = Some(state.slides.len());
                 state.slides.push(NativeSlide {
                     texts: Vec::new(),
@@ -17547,7 +17739,7 @@ fn parse_live_slide_list(
                 text_header_ready = false;
                 text_type = None;
                 outline_record_offset = None;
-                pending_hyperlink_visited = None;
+                pending_hyperlink = None;
             }
             RT_TEXT_HEADER_ATOM => {
                 if active_slide.is_none()
@@ -17565,7 +17757,7 @@ fn parse_live_slide_list(
                 text_header_ready = true;
                 text_type = Some(read_u32(bytes, record.body_start, PPT_STREAM)?);
                 outline_record_offset = None;
-                pending_hyperlink_visited = None;
+                pending_hyperlink = None;
             }
             RT_TEXT_CHARS_ATOM | RT_TEXT_BYTES_ATOM => {
                 let slide_index = active_slide.ok_or_else(|| {
@@ -17626,13 +17818,13 @@ fn parse_live_slide_list(
                 }
             }
             RT_INTERACTIVE_INFO => {
-                pending_hyperlink_visited = ppt_hyperlink_visited(bytes, record, state.limits);
+                pending_hyperlink = ppt_hyperlink_info(bytes, record, state.limits);
             }
             RT_TEXT_INTERACTIVE_INFO_ATOM => {
                 if let (Some(slide_index), Some(record_offset), Some(visited)) = (
                     active_slide,
                     outline_record_offset,
-                    pending_hyperlink_visited.take(),
+                    pending_hyperlink.take(),
                 ) && let Some(outline) = state.slides[slide_index]
                     .outline_texts
                     .iter_mut()
@@ -18456,6 +18648,7 @@ fn parse_ppt_textbox(
         .iter_mut()
         .find(|native| native.record_offset == record_offset)
     {
+        native.hyperlink_ranges = hyperlink_ranges;
         native.slide_number_positions = slide_number_positions;
         native.rendered_slide_number_positions = rendered_slide_number_positions;
         native.runs = Some(runs);
@@ -18547,7 +18740,7 @@ fn parse_ppt_hyperlink_ranges(
     limits: Limits,
 ) -> Vec<PptHyperlinkRange> {
     let mut ranges = Vec::new();
-    let mut pending_visited = None;
+    let mut pending_hyperlink = None;
     let mut cursor = textbox.body_start;
     while cursor < textbox.body_end {
         let Ok(record) = ppt_record_at(bytes, cursor, textbox.body_end, limits) else {
@@ -18555,10 +18748,10 @@ fn parse_ppt_hyperlink_ranges(
         };
         match record.record_type {
             RT_INTERACTIVE_INFO => {
-                pending_visited = ppt_hyperlink_visited(bytes, record, limits);
+                pending_hyperlink = ppt_hyperlink_info(bytes, record, limits);
             }
             RT_TEXT_INTERACTIVE_INFO_ATOM => {
-                if let Some(visited) = pending_visited.take()
+                if let Some(visited) = pending_hyperlink.take()
                     && let Some(range) =
                         ppt_hyperlink_range_atom(bytes, record, visited, text_length)
                 {
@@ -18576,7 +18769,7 @@ fn parse_ppt_hyperlink_ranges(
 fn ppt_hyperlink_range_atom(
     bytes: &[u8],
     record: PptRecord,
-    visited: bool,
+    (id, visited): (u32, bool),
     text_length: usize,
 ) -> Option<PptHyperlinkRange> {
     let data = bytes.get(record.body_start..record.body_end)?;
@@ -18588,13 +18781,14 @@ fn ppt_hyperlink_range_atom(
     let begin = begin as usize;
     let end = (end as usize).saturating_add(1).min(text_length);
     (begin < end).then_some(PptHyperlinkRange {
+        id,
         begin,
         end,
         visited,
     })
 }
 
-fn ppt_hyperlink_visited(bytes: &[u8], container: PptRecord, limits: Limits) -> Option<bool> {
+fn ppt_hyperlink_info(bytes: &[u8], container: PptRecord, limits: Limits) -> Option<(u32, bool)> {
     let mut cursor = container.body_start;
     while cursor < container.body_end {
         let record = ppt_record_at(bytes, cursor, container.body_end, limits).ok()?;
@@ -18605,7 +18799,7 @@ fn ppt_hyperlink_visited(bytes: &[u8], container: PptRecord, limits: Limits) -> 
             let flags = *data.get(11)?;
             let link_type = *data.get(12)?;
             return (hyperlink_id != 0 && matches!(action, 3 | 4 | 7) && link_type != 0xff)
-                .then_some(flags & (1 << 3) != 0);
+                .then_some((hyperlink_id, flags & (1 << 3) != 0));
         }
         cursor = record.body_end;
     }
@@ -19347,6 +19541,14 @@ fn materialize_ppt(
         state.limits,
         diagnostics,
     );
+    let hyperlink_action = |id| {
+        let (url, location) = state.hyperlinks.get(&id)?;
+        if !url.is_empty() {
+            return crate::model::PptxAction::web(url);
+        }
+        let slide_id = location.split(',').next()?.trim().parse::<u32>().ok()?;
+        state.slide_indices.get(&slide_id).copied().map(crate::model::PptxAction::navigate)
+    };
     for (slide_index, mut slide) in state.slides.into_iter().enumerate() {
         let mut materialized_drawings = Vec::with_capacity(slide.drawings.len());
         for mut drawing in slide.drawings {
@@ -19461,7 +19663,7 @@ fn materialize_ppt(
                     );
                 }
             }
-            document.push_object(PPT_STREAM, |numeric_id| Object {
+            let index = document.push_object(PPT_STREAM, |numeric_id| Object {
                 numeric_id,
                 parent_numeric_id: None,
                 stable_id: format!("ppt:slide:{slide_index}:drawing:{drawing_index}"),
@@ -19482,6 +19684,9 @@ fn materialize_ppt(
                 ),
                 visual: drawing.visual,
             })?;
+            if let SourceLocator::Legacy { action, .. } = &mut document.objects[index].source.locator {
+                *action = drawing.hyperlink_id.and_then(hyperlink_action);
+            }
         }
         let mut y = 32.0f32;
         let number = (u32::from(state.first_slide_number) + slide_index as u32).to_string();
@@ -19542,7 +19747,7 @@ fn materialize_ppt(
             }
             let text_length = u32::try_from(text.text.chars().count())
                 .map_err(|_| object_limit("PowerPoint text range exceeds supported range"))?;
-            document.push_object(PPT_STREAM, |numeric_id| Object {
+            let index = document.push_object(PPT_STREAM, |numeric_id| Object {
                 numeric_id,
                 parent_numeric_id: None,
                 stable_id: format!("ppt:slide:{slide_index}:text:{text_index}"),
@@ -19566,6 +19771,20 @@ fn materialize_ppt(
                     visual: Box::new(visual),
                 },
             })?;
+            for range in text.hyperlink_ranges {
+                let Some(click) = hyperlink_action(range.id) else { continue };
+                let mut source = document.objects[index].source.clone();
+                if let SourceLocator::Legacy { action, kind, text_range, .. } = &mut source.locator {
+                    *action = Some(click);
+                    if range.begin == 0 && range.end == text_length as usize {
+                        document.objects[index].source = source;
+                    } else {
+                        *kind = "hyperlink";
+                        *text_range = Some((range.begin as u32, range.end as u32));
+                        page_fields::push_link_region(&mut document.objects, index, source, state.limits.max_document_objects);
+                    }
+                }
+            }
             if text.bounds.is_none() {
                 y = (y + height + 8.0).min(state.slide_height);
             }
@@ -19628,6 +19847,7 @@ fn materialize_ppt_embedded_odf_chart(
                     background: false,
                     use_slide_background: false,
                     external_object_id: None,
+                    hyperlink_id: None,
                     rotation_degrees: 0.0,
                     flip_horizontal: false,
                 })
@@ -19674,6 +19894,7 @@ fn embedded_equation_drawings(
         },
         kind: ObjectKind::TextBox,
         external_object_id: None,
+        hyperlink_id: None,
         rotation_degrees: 0.0,
         flip_horizontal: false,
         ..source.clone()
@@ -19978,6 +20199,7 @@ fn legacy_source(
         part: stream.to_owned(),
         mapping,
         locator: SourceLocator::Legacy {
+            action: None,
             kind,
             stream: stream.to_owned(),
             record_offset,
@@ -20118,6 +20340,28 @@ fn object_limit(message: impl Into<String>) -> Diagnostic {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn real_legacy_cell_links_survive_scene_encoding() {
+        let bytes = include_bytes!("../../tests/fixtures/cell-links.xls");
+        let document = detect_and_parse(bytes, Limits::default()).unwrap().unwrap();
+        let actions: Vec<_> = document
+            .objects
+            .iter()
+            .filter_map(|object| match &object.source.locator {
+                crate::model::SourceLocator::Legacy { action, .. } => action.as_ref(),
+                _ => None,
+            })
+            .collect();
+        let scene = crate::protocol::encode(&document).unwrap();
+        assert!(scene.windows(11).any(|w| w == b"clickTarget"));
+        assert_eq!(
+            actions[0].target.as_deref(),
+            Some("https://example.org/guide")
+        );
+        assert_eq!(actions[1].action.as_deref(), Some("cell"));
+        assert_eq!(actions[1].target.as_deref(), Some("Last Page!B2"));
+    }
+
     #[test]
     fn real_presenter_notes_case() {
         let bytes = include_bytes!("../../tests/fixtures/presenter-notes.ppt");
@@ -20986,6 +21230,16 @@ mod tests {
         assert!(take_doc_floating_shapes(&mut shapes, 0, 10).is_empty());
         assert_eq!(take_doc_floating_shapes(&mut shapes, 10, 11).len(), 2);
         assert!(shapes.is_empty());
+    }
+
+    #[test]
+    fn binary_hyperlinks_preserve_doc_field_target() {
+        let bytes = include_bytes!("../../tests/fixtures/file-sample_1MB.doc");
+        let document = detect_and_parse(bytes, Limits::default()).unwrap().unwrap();
+        assert!(document.objects.iter().any(|o| matches!(&o.source.locator,
+            SourceLocator::Legacy { action: Some(a), .. }
+                if a.target.as_deref() == Some("https://products.office.com/en-us/word")
+        )));
     }
 
     #[test]
@@ -22457,6 +22711,8 @@ mod tests {
             plcf_bte_chpx: None,
             plcf_bte_papx: None,
             sttbf_ffn: None,
+            bookmark_names: None,
+            bookmark_starts: None,
             dop: None,
             clx: None,
             plcf_spa_mom: None,
@@ -24199,6 +24455,50 @@ mod tests {
     }
 
     #[test]
+    fn libreoffice_ppt_resolves_slide_subaddress() {
+        let bytes = include_bytes!("../../tests/fixtures/document-links.ppt");
+        let document = detect_and_parse(bytes, Limits::default()).unwrap().unwrap();
+        for (kind, target) in [("hyperlink", "https://example.com/docs"), ("command", "1")] {
+            assert!(document.objects.iter().any(|o| o.unit_index == 0 && matches!(&o.source.locator,
+                SourceLocator::Legacy { action: Some(a), .. }
+                    if a.kind == kind && a.target.as_deref() == Some(target)
+            )), "missing {kind} -> {target}");
+        }
+    }
+
+    #[test]
+    fn binary_hyperlinks_preserve_ppt_reference_and_character_range() {
+        let mut entry = ppt_record(0, RT_EXTERNAL_HYPERLINK_ATOM, &14_u32.to_le_bytes());
+        let url = "https://example.org/test".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        entry.extend(ppt_record(1 << 4, RT_CSTRING, &url));
+        let links = ppt_record(0x000f, RT_EXTERNAL_OBJECT_LIST, &ppt_record(0x000f, RT_EXTERNAL_HYPERLINK, &entry));
+        let mut interactive = [0u8; 16];
+        interactive[4..8].copy_from_slice(&14_u32.to_le_bytes());
+        interactive[8] = 4;
+        interactive[12] = 8;
+        let mut textbox = ppt_record(0, RT_TEXT_HEADER_ATOM, &4_u32.to_le_bytes());
+        textbox.extend(ppt_text_record("Click HERE now"));
+        textbox.extend(ppt_record(0x000f, RT_INTERACTIVE_INFO, &ppt_record(0, RT_INTERACTIVE_INFO_ATOM, &interactive)));
+        let range = [6_i32.to_le_bytes(), 9_i32.to_le_bytes()].concat();
+        textbox.extend(ppt_record(0, RT_TEXT_INTERACTIVE_INFO_ATOM, &range));
+        let mut body = ppt_record((1 << 4) | 2, OFFICE_ART_SP, &[0; 8]);
+        let anchor = [600_i16, 300, 3600, 1200].into_iter().flat_map(i16::to_le_bytes).collect::<Vec<_>>();
+        body.extend(ppt_record(0, OFFICE_ART_CLIENT_ANCHOR, &anchor));
+        body.extend(ppt_record(0x000f, OFFICE_ART_CLIENT_TEXTBOX, &textbox));
+        let shape = ppt_record(0x000f, OFFICE_ART_SP_CONTAINER, &body);
+        let (mut ppt, mut user) = minimal_ppt_payloads_with_document_records(None, "0", &[links], &[shape]);
+        ppt.resize(CFB_MINI_STREAM_CUTOFF, 0);
+        user.resize(CFB_MINI_STREAM_CUTOFF, 0);
+        let cfb = build_cfb(&[(PPT_STREAM, ppt), (PPT_CURRENT_USER_STREAM, user)]);
+        let document = detect_and_parse(&cfb, Limits::default()).unwrap().unwrap();
+        assert!(document.objects.iter().any(|o| o.text.as_deref() == Some("Click HERE now")));
+        assert!(document.objects.iter().any(|o| matches!(&o.source.locator,
+            SourceLocator::Legacy { text_range: Some((6, 10)), action: Some(a), .. }
+                if a.target.as_deref() == Some("https://example.org/test")
+        )));
+    }
+
+    #[test]
     fn native_ppt_uses_the_powerpoint_default_tab_size() {
         let mut shape_body = ppt_record((1 << 4) | 2, OFFICE_ART_SP, &[0; 8]);
         let mut anchor = Vec::new();
@@ -25507,6 +25807,7 @@ mod tests {
             background,
             use_slide_background: false,
             external_object_id: None,
+            hyperlink_id: None,
             rotation_degrees: 0.0,
             flip_horizontal: false,
         };
@@ -25838,6 +26139,7 @@ mod tests {
         assert_eq!(
             ranges,
             [PptHyperlinkRange {
+                id: 14,
                 begin: 0,
                 end: 100,
                 visited: false,
@@ -25859,6 +26161,7 @@ mod tests {
             &mut runs,
             &mut effects,
             &[PptHyperlinkRange {
+                id: 14,
                 begin: 2,
                 end: 5,
                 visited: false,
@@ -26063,6 +26366,8 @@ mod tests {
             fonts: HashMap::new(),
             default_character_style: PptCharacterStyle::default(),
             default_text_styles: HashMap::new(),
+            hyperlinks: HashMap::new(),
+            slide_indices: HashMap::new(),
             embedded_sounds: HashMap::new(),
             embedded_media_sound_ids: HashMap::new(),
             embedded_objects: HashMap::new(),
@@ -26257,6 +26562,7 @@ mod tests {
             background: false,
             use_slide_background: false,
             external_object_id: None,
+            hyperlink_id: None,
             rotation_degrees: 0.0,
             flip_horizontal: false,
         };
@@ -26305,6 +26611,7 @@ mod tests {
             background: false,
             use_slide_background: false,
             external_object_id: None,
+            hyperlink_id: None,
             rotation_degrees: -90.0,
             flip_horizontal: false,
         };
@@ -26369,6 +26676,7 @@ mod tests {
             background: false,
             use_slide_background: false,
             external_object_id: None,
+            hyperlink_id: None,
             rotation_degrees: 90.0,
             flip_horizontal: true,
         };
@@ -26410,6 +26718,7 @@ mod tests {
             background: false,
             use_slide_background: false,
             external_object_id: None,
+            hyperlink_id: None,
             rotation_degrees: 0.0,
             flip_horizontal: true,
         };
@@ -26684,6 +26993,8 @@ mod tests {
             fonts: HashMap::new(),
             default_character_style: PptCharacterStyle::default(),
             default_text_styles: HashMap::new(),
+            hyperlinks: HashMap::new(),
+            slide_indices: HashMap::new(),
             embedded_sounds: HashMap::new(),
             embedded_media_sound_ids: HashMap::new(),
             embedded_objects: HashMap::new(),
@@ -26728,6 +27039,8 @@ mod tests {
             fonts: HashMap::new(),
             default_character_style: PptCharacterStyle::default(),
             default_text_styles: HashMap::new(),
+            hyperlinks: HashMap::new(),
+            slide_indices: HashMap::new(),
             embedded_sounds: HashMap::new(),
             embedded_media_sound_ids: HashMap::new(),
             embedded_objects: HashMap::new(),
@@ -27873,6 +28186,7 @@ mod tests {
             background: false,
             use_slide_background: false,
             external_object_id: None,
+            hyperlink_id: None,
             rotation_degrees: 0.0,
             flip_horizontal: false,
         };
