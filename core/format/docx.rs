@@ -11,8 +11,8 @@ use crate::limits::Limits;
 use crate::model::{
     AffineTransform, BlendMode, Document, DocumentFormat, DocumentKind, FillRule, Geometry,
     GradientStop, ImageAdjustment, ImageCrop, LineCompound, MappingQuality, Object, ObjectKind,
-    OutlineItem, Paint, PathCommand, Rect, Shadow, SourceLocator, SourceRef,
-    StrokeStyle, TextAlign, TextAutoFit, TextDirection, TextEffect, TextLayout, TextOrientation,
+    OutlineItem, Paint, PathCommand, Rect, Shadow, SourceLocator, SourceRef, StrokeStyle,
+    TextAlign, TextAutoFit, TextDirection, TextEffect, TextLayout, TextOrientation,
     TextParagraphLayout, TextRun, TextTabLeader, TextTabStop, TextVerticalAlign, Unit, UnitKind,
     Visual, VisualBrushChild,
 };
@@ -12018,7 +12018,8 @@ fn finish_word_field(
         }
         return Ok(());
     }
-    if field.separated && field.paragraph_index == paragraph.index
+    if field.separated
+        && field.paragraph_index == paragraph.index
         && field.result_start < paragraph.text_length
         && let Some(target) = page_fields::hyperlink_field(&field.instruction)
     {
@@ -14921,11 +14922,16 @@ fn resolve_drawing_resources(
         .collect::<HashMap<_, _>>();
     let mut resolve_paragraph = |paragraph: &mut Paragraph| -> Result<(), Diagnostic> {
         paragraph.hyperlinks.retain_mut(|link| {
-            let Some(id) = link.target.strip_prefix("rel:") else { return true };
-            let Some(relationship) = relationship_map.get(id).filter(|rel|
-                rel.type_uri.ends_with("/hyperlink") && rel.target.len() <= 2048
-                && (rel.external || rel.target.starts_with('#'))
-            ) else { return false };
+            let Some(id) = link.target.strip_prefix("rel:") else {
+                return true;
+            };
+            let Some(relationship) = relationship_map.get(id).filter(|rel| {
+                rel.type_uri.ends_with("/hyperlink")
+                    && rel.target.len() <= 2048
+                    && (rel.external || rel.target.starts_with('#'))
+            }) else {
+                return false;
+            };
             link.target.clone_from(&relationship.target);
             true
         });
@@ -15912,12 +15918,20 @@ fn layout_document_with_font_metrics_at(
         }
     }
     resolve_page_references(&mut layout.objects, &bookmarks, &page_references);
-    page_fields::resolve_text_links(&mut layout.objects, &bookmarks, &hyperlinks, limits.max_document_objects, |object| {
-        match &object.source.locator {
-            SourceLocator::Docx { kind: "paragraph", paragraph_index, .. } if object.source.part == part => *paragraph_index,
+    page_fields::resolve_text_links(
+        &mut layout.objects,
+        &bookmarks,
+        &hyperlinks,
+        limits.max_document_objects,
+        |object| match &object.source.locator {
+            SourceLocator::Docx {
+                kind: "paragraph",
+                paragraph_index,
+                ..
+            } if object.source.part == part => *paragraph_index,
             _ => None,
-        }
-    });
+        },
+    );
 
     Ok(Document {
         fatal: false,
@@ -33699,7 +33713,8 @@ mod tests {
         let package = Package::open(
             include_bytes!("../../tests/fixtures/word-2007-table.docx"),
             Limits::default(),
-        ).unwrap();
+        )
+        .unwrap();
         let document = parse(&package, PART, Vec::new()).unwrap();
         assert!(document.objects.iter().any(|object| matches!(&object.source.locator,
             SourceLocator::Docx { action: Some(action), .. }
@@ -33711,7 +33726,11 @@ mod tests {
         </w:body></w:document>"#;
         let parsed = parse_document_xml(xml, Limits::default(), PART, Vec::new()).unwrap();
         let document = layout_document(parsed, Limits::default(), PART).unwrap();
-        let target = document.objects.iter().find(|object| object.text.as_deref() == Some("Target")).unwrap();
+        let target = document
+            .objects
+            .iter()
+            .find(|object| object.text.as_deref() == Some("Target"))
+            .unwrap();
         assert!(document.objects.iter().any(|object| matches!(&object.source.locator,
             SourceLocator::Docx { text_range: Some((6, 10)), action: Some(action), .. }
                 if action.action.as_deref() == Some("reveal") && action.target.as_ref() == Some(&target.stable_id)

@@ -11644,7 +11644,12 @@ fn push_graphic_frame(
                     },
                     visual,
                 });
-                super::page_fields::attach_run_links(&mut state.objects, numeric_id as usize, cell.links, object_limit);
+                super::page_fields::attach_run_links(
+                    &mut state.objects,
+                    numeric_id as usize,
+                    cell.links,
+                    object_limit,
+                );
             }
         }
         for (key, border) in table_borders {
@@ -17108,7 +17113,12 @@ fn push_shape(
     } else {
         state.objects.push(object);
     }
-    super::page_fields::attach_run_links(&mut state.objects, numeric_id as usize, shape.links, object_limit);
+    super::page_fields::attach_run_links(
+        &mut state.objects,
+        numeric_id as usize,
+        shape.links,
+        object_limit,
+    );
     if let Some((width, height, children)) = math_layout {
         let x = math_region.x
             + match shape.align {

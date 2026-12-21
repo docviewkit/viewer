@@ -327,20 +327,32 @@ pub(super) fn push_link_region(
 
 /// DrawingML and ODF accumulate UTF-8 byte offsets as text is parsed. Convert only
 /// once, after layout, to the scalar offsets used by the scene's source locators.
-#[cfg(any(feature = "native-formats", feature = "odf-formats", feature = "legacy-office-formats"))]
+#[cfg(any(
+    feature = "native-formats",
+    feature = "odf-formats",
+    feature = "legacy-office-formats"
+))]
 pub(super) fn attach_run_links(
     objects: &mut Vec<Object>,
     index: usize,
     links: Vec<(usize, usize, PptxAction)>,
     limit: usize,
 ) {
-    if links.is_empty() { return; }
-    let Some(text) = objects.get(index).and_then(|object| object.text.clone()) else { return; };
+    if links.is_empty() {
+        return;
+    }
+    let Some(text) = objects.get(index).and_then(|object| object.text.clone()) else {
+        return;
+    };
     let mut offset = 0;
     let mut chars = 0;
     for (start, end, link) in links {
-        let (Some(gap), Some(label)) = (text.get(offset..start), text.get(start..end)) else { continue; };
-        if label.is_empty() { continue; }
+        let (Some(gap), Some(label)) = (text.get(offset..start), text.get(start..end)) else {
+            continue;
+        };
+        if label.is_empty() {
+            continue;
+        }
         chars += gap.chars().count() as u32;
         let from = chars;
         chars += label.chars().count() as u32;
@@ -348,11 +360,17 @@ pub(super) fn attach_run_links(
         let mut source = objects[index].source.clone();
         let range = Some((from, chars));
         match &mut source.locator {
-            SourceLocator::OdpElement { action, text_range, .. } => {
+            SourceLocator::OdpElement {
+                action, text_range, ..
+            } => {
                 *action = Some(link);
                 *text_range = range;
             }
-            SourceLocator::PptxShape { metadata, text_range, .. } => {
+            SourceLocator::PptxShape {
+                metadata,
+                text_range,
+                ..
+            } => {
                 metadata.click_action = Some(link);
                 *text_range = range;
             }

@@ -1043,7 +1043,10 @@ impl PreparedOfd {
                 && let Some(link) = action.as_mut()
                 && link.kind == "page"
             {
-                *action = link.target.as_ref().and_then(|id| self.page_ids.iter().position(|p| p == id))
+                *action = link
+                    .target
+                    .as_ref()
+                    .and_then(|id| self.page_ids.iter().position(|p| p == id))
                     .map(crate::model::PptxAction::navigate);
             }
         }
@@ -1514,17 +1517,37 @@ fn render_page(
                 }
             }
         }
-        if let Some(actions) = node.children.iter().find(|child| child.local_name() == "Actions")
-            && let Some(click) = actions.children.iter().find(|a| a.attribute("Event") == Some("CLICK"))
-            && let Some(link) = click.children.iter().find_map(|child| match child.local_name() {
-                "URI" => crate::model::PptxAction::web(child.attribute("URI")?),
-                "Goto" => {
-                    let id = child.children.iter().find(|c| c.local_name() == "Dest")?.attribute("PageID")?;
-                    if id.len() > 32 { return None; }
-                    Some(crate::model::PptxAction {kind:"page".into(), action:None, target:Some(id.into()), tooltip:None})
-                }
-                _ => None,
-            })
+        if let Some(actions) = node
+            .children
+            .iter()
+            .find(|child| child.local_name() == "Actions")
+            && let Some(click) = actions
+                .children
+                .iter()
+                .find(|a| a.attribute("Event") == Some("CLICK"))
+            && let Some(link) = click
+                .children
+                .iter()
+                .find_map(|child| match child.local_name() {
+                    "URI" => crate::model::PptxAction::web(child.attribute("URI")?),
+                    "Goto" => {
+                        let id = child
+                            .children
+                            .iter()
+                            .find(|c| c.local_name() == "Dest")?
+                            .attribute("PageID")?;
+                        if id.len() > 32 {
+                            return None;
+                        }
+                        Some(crate::model::PptxAction {
+                            kind: "page".into(),
+                            action: None,
+                            target: Some(id.into()),
+                            tooltip: None,
+                        })
+                    }
+                    _ => None,
+                })
         {
             for object in &mut document.objects[first..] {
                 if let SourceLocator::Ofd { action, .. } = &mut object.source.locator {

@@ -205,6 +205,8 @@ export type SourceRef =
       readonly path: string;
       readonly row?: number;
       readonly column?: number;
+      readonly textRange?: readonly [start: number, end: number];
+      readonly actions?: readonly DocumentAction[];
       readonly mapping: MappingQuality;
     }
   | {
@@ -215,6 +217,7 @@ export type SourceRef =
       readonly address?: string;
       readonly formula?: string;
       readonly drawingId?: number;
+      readonly actions?: readonly DocumentAction[];
       readonly mapping: MappingQuality;
     }
   | {
@@ -226,12 +229,13 @@ export type SourceRef =
       readonly column?: number;
       readonly elementId?: string;
       readonly path: string;
+      readonly actions?: readonly DocumentAction[];
       readonly mapping: MappingQuality;
     }
   | {
       readonly format: "docx";
       readonly part: string;
-      readonly kind: "paragraph" | "drawing" | "table" | "table-cell";
+      readonly kind: "hyperlink" | "paragraph" | "drawing" | "table" | "table-cell";
       readonly paragraphId?: string;
       readonly paragraphIndex?: number;
       readonly drawingId?: number;
@@ -244,20 +248,22 @@ export type SourceRef =
   | {
       readonly format: "odt";
       readonly part: string;
-      readonly kind: "element" | "text-range" | "table-cell";
+      readonly kind: "hyperlink" | "element" | "text-range" | "table-cell";
       readonly elementId?: string;
       readonly path: string;
       readonly row?: number;
       readonly column?: number;
       readonly textRange?: readonly [start: number, end: number];
+      readonly actions?: readonly DocumentAction[];
       readonly mapping: MappingQuality;
     }
   | {
       readonly format: "rtf";
       readonly part: string;
-      readonly kind: "paragraph";
+      readonly kind: "hyperlink" | "paragraph";
       readonly paragraphIndex: number;
       readonly textRange?: readonly [start: number, end: number];
+      readonly actions?: readonly DocumentAction[];
       readonly mapping: MappingQuality;
     }
   | {
@@ -279,10 +285,11 @@ export type SourceRef =
   | {
       readonly format: "ppt";
       readonly part: string;
-      readonly kind: "text" | "drawing";
+      readonly kind: "hyperlink" | "text" | "drawing";
       readonly stream: "PowerPoint Document";
       readonly recordOffset?: number;
       readonly textRange?: readonly [start: number, end: number];
+      readonly actions?: readonly DocumentAction[];
       readonly mapping: MappingQuality;
     }
   | {
@@ -294,45 +301,53 @@ export type SourceRef =
       readonly row?: number;
       readonly column?: number;
       readonly textRange?: readonly [start: number, end: number];
+      readonly actions?: readonly DocumentAction[];
       readonly mapping: MappingQuality;
     }
   | {
       readonly format: "doc";
       readonly part: string;
-      readonly kind: "paragraph";
+      readonly kind: "hyperlink" | "paragraph";
       readonly stream: "WordDocument";
       readonly recordOffset?: number;
       readonly textRange?: readonly [start: number, end: number];
+      readonly actions?: readonly DocumentAction[];
       readonly mapping: MappingQuality;
     }
   | {
       readonly format: "pages";
       readonly part: string;
-      readonly kind:
+      readonly kind: "hyperlink"
         | "preview"
         | "body"
         | "inline-image"
         | "page-background"
         | IworkDrawableKind;
       readonly component: string;
+      readonly textRange?: readonly [start: number, end: number];
+      readonly actions?: readonly DocumentAction[];
       readonly mapping: MappingQuality;
     }
   | {
       readonly format: "numbers";
       readonly part: string;
-      readonly kind: "preview" | "cell" | "sheet-background" | IworkDrawableKind;
+      readonly kind: "hyperlink" | "preview" | "cell" | "sheet-background" | IworkDrawableKind;
       readonly component: string;
+      readonly textRange?: readonly [start: number, end: number];
+      readonly actions?: readonly DocumentAction[];
       readonly mapping: MappingQuality;
     }
   | {
       readonly format: "keynote";
       readonly part: string;
-      readonly kind:
+      readonly kind: "hyperlink"
         | "preview"
         | "slide-preview"
         | "slide-background"
         | IworkDrawableKind;
       readonly component: string;
+      readonly textRange?: readonly [start: number, end: number];
+      readonly actions?: readonly DocumentAction[];
       readonly mapping: MappingQuality;
     }
   | {
@@ -349,6 +364,7 @@ export type SourceRef =
       readonly part: string;
       readonly kind: "canvas" | "glyphs" | "path";
       readonly path: string;
+      readonly actions?: readonly DocumentAction[];
       readonly mapping: MappingQuality;
     }
   | {
@@ -356,6 +372,7 @@ export type SourceRef =
       readonly part: string;
       readonly kind: "text" | "path" | "image" | "seal";
       readonly path: string;
+      readonly actions?: readonly DocumentAction[];
       readonly mapping: MappingQuality;
     };
 
@@ -880,6 +897,8 @@ function immutableSource(source: SourceRef): SourceRef {
         path: source.path,
         ...(source.row === undefined ? {} : { row: source.row }),
         ...(source.column === undefined ? {} : { column: source.column }),
+        ...immutableTextRange(source.textRange),
+        ...immutableActions(source.actions),
         mapping: source.mapping,
       });
     case "xlsx":
@@ -891,6 +910,7 @@ function immutableSource(source: SourceRef): SourceRef {
         ...(source.address === undefined ? {} : { address: source.address }),
         ...(source.formula === undefined ? {} : { formula: source.formula }),
         ...(source.drawingId === undefined ? {} : { drawingId: source.drawingId }),
+        ...immutableActions(source.actions),
         mapping: source.mapping,
       });
     case "ods":
@@ -903,6 +923,7 @@ function immutableSource(source: SourceRef): SourceRef {
         ...(source.column === undefined ? {} : { column: source.column }),
         ...(source.elementId === undefined ? {} : { elementId: source.elementId }),
         path: source.path,
+        ...immutableActions(source.actions),
         mapping: source.mapping,
       });
     case "docx":
@@ -929,16 +950,18 @@ function immutableSource(source: SourceRef): SourceRef {
         ...(source.row === undefined ? {} : { row: source.row }),
         ...(source.column === undefined ? {} : { column: source.column }),
         ...immutableTextRange(source.textRange),
+        ...immutableActions(source.actions),
         mapping: source.mapping,
       });
     case "rtf":
-      if (source.kind === "paragraph") {
+      if (source.kind !== "picture") {
         return Object.freeze({
           format: source.format,
           part: source.part,
           kind: source.kind,
           paragraphIndex: source.paragraphIndex,
           ...immutableTextRange(source.textRange),
+          ...immutableActions(source.actions),
           mapping: source.mapping,
         });
       }
@@ -967,6 +990,7 @@ function immutableSource(source: SourceRef): SourceRef {
         stream: source.stream,
         ...(source.recordOffset === undefined ? {} : { recordOffset: source.recordOffset }),
         ...immutableTextRange(source.textRange),
+        ...immutableActions(source.actions),
         mapping: source.mapping,
       });
     case "xls":
@@ -979,6 +1003,7 @@ function immutableSource(source: SourceRef): SourceRef {
         ...(source.row === undefined ? {} : { row: source.row }),
         ...(source.column === undefined ? {} : { column: source.column }),
         ...immutableTextRange(source.textRange),
+        ...immutableActions(source.actions),
         mapping: source.mapping,
       });
     case "doc":
@@ -989,6 +1014,7 @@ function immutableSource(source: SourceRef): SourceRef {
         stream: source.stream,
         ...(source.recordOffset === undefined ? {} : { recordOffset: source.recordOffset }),
         ...immutableTextRange(source.textRange),
+        ...immutableActions(source.actions),
         mapping: source.mapping,
       });
     case "pages":
@@ -997,6 +1023,8 @@ function immutableSource(source: SourceRef): SourceRef {
         part: source.part,
         kind: source.kind,
         component: source.component,
+        ...immutableTextRange(source.textRange),
+        ...immutableActions(source.actions),
         mapping: source.mapping,
       });
     case "numbers":
@@ -1005,6 +1033,8 @@ function immutableSource(source: SourceRef): SourceRef {
         part: source.part,
         kind: source.kind,
         component: source.component,
+        ...immutableTextRange(source.textRange),
+        ...immutableActions(source.actions),
         mapping: source.mapping,
       });
     case "keynote":
@@ -1013,6 +1043,8 @@ function immutableSource(source: SourceRef): SourceRef {
         part: source.part,
         kind: source.kind,
         component: source.component,
+        ...immutableTextRange(source.textRange),
+        ...immutableActions(source.actions),
         mapping: source.mapping,
       });
     case "pdf":
@@ -1031,6 +1063,7 @@ function immutableSource(source: SourceRef): SourceRef {
         part: source.part,
         kind: source.kind,
         path: source.path,
+        ...immutableActions(source.actions),
         mapping: source.mapping,
       });
     case "ofd":
@@ -1039,6 +1072,7 @@ function immutableSource(source: SourceRef): SourceRef {
         part: source.part,
         kind: source.kind,
         path: source.path,
+        ...immutableActions(source.actions),
         mapping: source.mapping,
       });
   }

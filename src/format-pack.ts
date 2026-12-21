@@ -167,7 +167,7 @@ function detectZipFormatPackCandidate(bytes: Uint8Array): FormatPackCandidate | 
   let hasXpsPage = false;
   let hasOfdRoot = false;
   let hasOfdDocument = false;
-  let hasOfdPage = false;
+  let hasOfdXmlPart = false;
   for (let entry = 0; entry < entryCount; entry += 1) {
     if (offset + 46 > endOffset || view.getUint32(offset, true) !== ZIP_CENTRAL_FILE) return undefined;
     const nameBytes = view.getUint16(offset + 28, true);
@@ -209,14 +209,17 @@ function detectZipFormatPackCandidate(bytes: Uint8Array): FormatPackCandidate | 
       || hasAsciiSuffix(bytes, nameOffset, partBytes, "FixedDoc.xaml");
     hasXpsPage ||= hasAsciiSuffix(bytes, nameOffset, partBytes, ".fpage")
       || hasAsciiSuffix(bytes, nameOffset, partBytes, ".xaml");
-    hasOfdRoot ||= isAsciiName(bytes, nameOffset, nameBytes, "OFD.xml");
-    hasOfdDocument ||= hasNestedAsciiSuffix(bytes, nameOffset, nameBytes, "/Document.xml");
-    hasOfdPage ||= hasNestedAsciiSuffix(bytes, nameOffset, nameBytes, "/Content.xml");
+    // DocRoot and page BaseLoc can both reference files at the ZIP root.
+    // Only the native parser resolves and validates the actual page references.
+    if (isAsciiName(bytes, nameOffset, nameBytes, "OFD.xml")) hasOfdRoot = true;
+    else if (isAsciiName(bytes, nameOffset, nameBytes, "Document.xml")
+      || hasNestedAsciiSuffix(bytes, nameOffset, nameBytes, "/Document.xml")) hasOfdDocument = true;
+    else if (hasAsciiSuffix(bytes, nameOffset, nameBytes, ".xml")) hasOfdXmlPart = true;
     if (hasOdfMimetype && hasOdfContent && hasOdfManifest) return "odf";
     if ((hasIndex && hasMetadata) || (hasDirectoryIndex && hasDirectoryMetadata)) return "iwork";
     if (hasXpsPage && ((hasXpsSequence && hasXpsDocument)
       || (hasOpcTypes && hasOpcRelationships && (hasXpsSequence || hasXpsDocument)))) return "xps";
-    if (hasOfdRoot && hasOfdDocument && hasOfdPage) return "ofd";
+    if (hasOfdRoot && hasOfdDocument && hasOfdXmlPart) return "ofd";
     offset = next;
   }
   return undefined;

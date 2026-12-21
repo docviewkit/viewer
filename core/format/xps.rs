@@ -160,7 +160,12 @@ fn prepare_impl(
         }
     }
     let mut destinations = HashMap::new();
-    let page_parts = collect_page_parts(&package, &sequence_part, &mut diagnostics, &mut destinations)?;
+    let page_parts = collect_page_parts(
+        &package,
+        &sequence_part,
+        &mut diagnostics,
+        &mut destinations,
+    )?;
     for (index, part) in page_parts.iter().enumerate() {
         destinations.entry(part.clone()).or_insert(index);
     }
@@ -424,16 +429,21 @@ fn collect_page_parts(
                 continue;
             }
             let source = required_attribute(page, "Source", &document_part)?;
-            for target in page.children.iter()
+            for target in page
+                .children
+                .iter()
                 .filter(|child| child.local_name() == "PageContent.LinkTargets")
                 .flat_map(|list| &list.children)
                 .filter(|child| child.local_name() == "LinkTarget")
             {
                 if let Some(name) = target.attribute("Name")
-                    && !name.is_empty() && name.len() <= 2048
+                    && !name.is_empty()
+                    && name.len() <= 2048
                     && destinations.len() < package.limits().max_document_objects
                 {
-                    destinations.entry(format!("#{name}")).or_insert(page_parts.len());
+                    destinations
+                        .entry(format!("#{name}"))
+                        .or_insert(page_parts.len());
                 }
             }
             page_parts.push(resolve_part(&document_part, source)?);
@@ -586,7 +596,6 @@ fn parse(
         let page = page.as_ref().unwrap();
         context.collect_resources(page, page_part)?;
         context.render_children(page, None, "FixedPage")?;
-
     }
     if document.units.is_empty() {
         return Err(format_error(
@@ -704,21 +713,30 @@ impl PageContext<'_, '_> {
                 Ok(())
             }
         };
-        if let Some(uri) = node.attribute("FixedPage.NavigateUri").or_else(|| node.attribute("NavigateUri"))
+        if let Some(uri) = node
+            .attribute("FixedPage.NavigateUri")
+            .or_else(|| node.attribute("NavigateUri"))
             && uri.len() <= 2048
             && let Some(link) = crate::model::PptxAction::web(uri).or_else(|| {
                 let part = if uri.starts_with('#') {
                     uri.to_owned()
                 } else {
                     let path = uri.split('#').next()?;
-                    if path.contains(':') { return None; }
+                    if path.contains(':') {
+                        return None;
+                    }
                     resolve_part(self.page_part, path).ok()?
                 };
-                self.destinations.get(&part).copied().map(crate::model::PptxAction::navigate)
+                self.destinations
+                    .get(&part)
+                    .copied()
+                    .map(crate::model::PptxAction::navigate)
             })
         {
             for object in &mut self.objects[start..] {
-                if object.kind != ObjectKind::Group && let SourceLocator::Xps { action, .. } = &mut object.source.locator {
+                if object.kind != ObjectKind::Group
+                    && let SourceLocator::Xps { action, .. } = &mut object.source.locator
+                {
                     action.get_or_insert_with(|| link.clone());
                 }
             }

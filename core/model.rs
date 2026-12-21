@@ -329,18 +329,45 @@ pub struct PptxAction {
 }
 
 impl PptxAction {
+    #[cfg(any(
+        feature = "native-formats",
+        feature = "odf-formats",
+        feature = "legacy-office-formats",
+        feature = "iwork-formats",
+        feature = "xps-formats",
+        feature = "ofd-formats"
+    ))]
     pub(crate) fn web(target: &str) -> Option<Self> {
         let (scheme, host) = target.split_once("://")?;
-        if target.len() > 2048 || host.is_empty() || target.chars().any(char::is_control)
+        if target.len() > 2048
+            || host.is_empty()
+            || target.chars().any(char::is_control)
             || !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
         {
             return None;
         }
-        Some(Self { kind: "hyperlink".into(), action: None, target: Some(target.into()), tooltip: None })
+        Some(Self {
+            kind: "hyperlink".into(),
+            action: None,
+            target: Some(target.into()),
+            tooltip: None,
+        })
     }
 
+    #[cfg(any(
+        feature = "native-formats",
+        feature = "legacy-office-formats",
+        feature = "iwork-formats",
+        feature = "xps-formats",
+        feature = "ofd-formats"
+    ))]
     pub(crate) fn navigate(index: usize) -> Self {
-        Self { kind: "command".into(), action: Some("navigate".into()), target: Some(index.to_string()), tooltip: None }
+        Self {
+            kind: "command".into(),
+            action: Some("navigate".into()),
+            target: Some(index.to_string()),
+            tooltip: None,
+        }
     }
 }
 

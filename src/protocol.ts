@@ -480,6 +480,13 @@ function readSource(
   const fields = readFields(reader);
   const locator = `${format} ${kind}`;
 
+  const click = readAction(fields, "click", locator);
+  const clickFields = click === undefined ? {} : { actions: [click] };
+  const linkedRange = () => {
+    const textRange = optionalTextRange(fields, locator);
+    return textRange === undefined ? clickFields : { ...clickFields, textRange };
+  };
+
   switch (format) {
     case "pptx": {
       if (kind !== "shape") break;
@@ -494,7 +501,7 @@ function readSource(
         throw new OfficeEngineError("CORE_PROTOCOL_INVALID", `Invalid ${locator} source field hidden`);
       }
       const actions = [
-        readAction(fields, "click", locator),
+        click,
         readAction(fields, "hover", locator),
       ].filter((action): action is DocumentAction => action !== undefined);
       return {
@@ -526,6 +533,7 @@ function readSource(
         path: requiredStringField(fields, "path", locator),
         ...(row === undefined ? {} : { row }),
         ...(column === undefined ? {} : { column }),
+        ...linkedRange(),
         mapping,
       };
     }
@@ -542,6 +550,7 @@ function readSource(
         ...(address === undefined ? {} : { address }),
         ...(formula === undefined ? {} : { formula }),
         ...(drawingId === undefined ? {} : { drawingId }),
+        ...clickFields,
         mapping,
       };
     }
@@ -559,19 +568,18 @@ function readSource(
         ...(column === undefined ? {} : { column }),
         ...(elementId === undefined ? {} : { elementId }),
         path: requiredStringField(fields, "path", locator),
+        ...clickFields,
         mapping,
       };
     }
     case "docx": {
-      if (kind !== "paragraph" && kind !== "drawing" && kind !== "table" && kind !== "table-cell") break;
+      if (kind !== "hyperlink" && kind !== "paragraph" && kind !== "drawing" && kind !== "table" && kind !== "table-cell") break;
       const paragraphId = optionalStringField(fields, "paragraphId", locator);
       const paragraphIndex = optionalUnsignedField(fields, "paragraphIndex", locator);
       const drawingId = optionalUnsignedField(fields, "drawingId", locator);
       const row = optionalUnsignedField(fields, "row", locator);
       const column = optionalUnsignedField(fields, "column", locator);
       const textRange = optionalTextRange(fields, locator);
-      const actions = [readAction(fields, "click", locator)]
-        .filter((action): action is DocumentAction => action !== undefined);
       return {
         format,
         part,
@@ -582,12 +590,12 @@ function readSource(
         ...(row === undefined ? {} : { row }),
         ...(column === undefined ? {} : { column }),
         ...(textRange === undefined ? {} : { textRange }),
-        ...(actions.length === 0 ? {} : { actions }),
+        ...clickFields,
         mapping,
       };
     }
     case "odt": {
-      if (kind !== "element" && kind !== "text-range" && kind !== "table-cell") break;
+      if (kind !== "hyperlink" && kind !== "element" && kind !== "text-range" && kind !== "table-cell") break;
       const elementId = optionalStringField(fields, "elementId", locator);
       const row = optionalUnsignedField(fields, "row", locator);
       const column = optionalUnsignedField(fields, "column", locator);
@@ -601,16 +609,18 @@ function readSource(
         ...(row === undefined ? {} : { row }),
         ...(column === undefined ? {} : { column }),
         ...(textRange === undefined ? {} : { textRange }),
+        ...clickFields,
         mapping,
       };
     }
     case "rtf": {
-      if (kind === "paragraph") {
+      if (kind === "paragraph" || kind === "hyperlink") {
         const textRange = optionalTextRange(fields, locator);
         return {
           format,
           part,
           kind,
+          ...clickFields,
           paragraphIndex: requiredUnsignedField(fields, "index", locator),
           ...(textRange === undefined ? {} : { textRange }),
           mapping,
@@ -641,11 +651,11 @@ function readSource(
       };
     }
     case "ppt": {
-      if (kind !== "text" && kind !== "drawing") break;
+      if (kind !== "hyperlink" && kind !== "text" && kind !== "drawing") break;
       const stream = requiredStringField(fields, "stream", locator);
       if (stream !== "PowerPoint Document") break;
       const recordOffset = optionalUnsignedField(fields, "recordOffset", locator);
-      const textRange = kind === "text" ? optionalTextRange(fields, locator) : undefined;
+      const textRange = kind === "drawing" ? undefined : optionalTextRange(fields, locator);
       return {
         format,
         part,
@@ -653,6 +663,7 @@ function readSource(
         stream,
         ...(recordOffset === undefined ? {} : { recordOffset }),
         ...(textRange === undefined ? {} : { textRange }),
+        ...clickFields,
         mapping,
       };
     }
@@ -673,11 +684,12 @@ function readSource(
         ...(row === undefined ? {} : { row }),
         ...(column === undefined ? {} : { column }),
         ...(textRange === undefined ? {} : { textRange }),
+        ...clickFields,
         mapping,
       };
     }
     case "doc": {
-      if (kind !== "paragraph") break;
+      if (kind !== "hyperlink" && kind !== "paragraph") break;
       const stream = requiredStringField(fields, "stream", locator);
       if (stream !== "WordDocument") break;
       const recordOffset = optionalUnsignedField(fields, "recordOffset", locator);
@@ -689,38 +701,42 @@ function readSource(
         stream,
         ...(recordOffset === undefined ? {} : { recordOffset }),
         ...(textRange === undefined ? {} : { textRange }),
+        ...clickFields,
         mapping,
       };
     }
     case "pages": {
-      if (kind !== "preview" && kind !== "body" && kind !== "inline-image" && kind !== "page-background"
+      if (kind !== "hyperlink" && kind !== "preview" && kind !== "body" && kind !== "inline-image" && kind !== "page-background"
         && !isIworkDrawableKind(kind)) break;
       return {
         format,
         part,
         kind,
         component: requiredStringField(fields, "component", locator),
+        ...linkedRange(),
         mapping,
       };
     }
     case "numbers": {
-      if (kind !== "preview" && kind !== "cell" && kind !== "sheet-background" && !isIworkDrawableKind(kind)) break;
+      if (kind !== "hyperlink" && kind !== "preview" && kind !== "cell" && kind !== "sheet-background" && !isIworkDrawableKind(kind)) break;
       return {
         format,
         part,
         kind,
         component: requiredStringField(fields, "component", locator),
+        ...linkedRange(),
         mapping,
       };
     }
     case "keynote": {
-      if (kind !== "preview" && kind !== "slide-preview" && kind !== "slide-background"
+      if (kind !== "hyperlink" && kind !== "preview" && kind !== "slide-preview" && kind !== "slide-background"
         && !isIworkDrawableKind(kind)) break;
       return {
         format,
         part,
         kind,
         component: requiredStringField(fields, "component", locator),
+        ...linkedRange(),
         mapping,
       };
     }
@@ -730,7 +746,7 @@ function readSource(
       const objectNumber = optionalUnsignedField(fields, "objectNumber", locator);
       const byteOffset = optionalUnsignedField(fields, "byteOffset", locator);
       const actions = [
-        readAction(fields, "click", locator),
+        click,
         readAction(fields, "hover", locator),
       ].filter((action): action is DocumentAction => action !== undefined);
       return {
@@ -750,6 +766,7 @@ function readSource(
         part,
         kind,
         path: requiredStringField(fields, "path", locator),
+        ...clickFields,
         mapping,
       };
     }
@@ -760,6 +777,7 @@ function readSource(
         part,
         kind,
         path: requiredStringField(fields, "path", locator),
+        ...clickFields,
         mapping,
       };
     }

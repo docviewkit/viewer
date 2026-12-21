@@ -361,12 +361,20 @@ impl RtfParser<'_> {
             self.limits,
             font_metrics,
         )?;
-        page_fields::resolve_text_links(&mut document.objects, &self.bookmarks, &self.links, self.limits.max_document_objects, |object| {
-            match &object.source.locator {
-                SourceLocator::Flat { kind: "paragraph", index, .. } => *index,
+        page_fields::resolve_text_links(
+            &mut document.objects,
+            &self.bookmarks,
+            &self.links,
+            self.limits.max_document_objects,
+            |object| match &object.source.locator {
+                SourceLocator::Flat {
+                    kind: "paragraph",
+                    index,
+                    ..
+                } => *index,
                 _ => None,
-            }
-        });
+            },
+        );
         Ok(document)
     }
 
@@ -420,7 +428,10 @@ impl RtfParser<'_> {
         {
             let end = self.current.text.chars().count() as u32;
             if start < end {
-                self.links.entry(index).or_default().push(page_fields::TextLink { target, start, end });
+                self.links
+                    .entry(index)
+                    .or_default()
+                    .push(page_fields::TextLink { target, start, end });
             }
         }
         self.group_offsets.pop();
@@ -541,14 +552,18 @@ impl RtfParser<'_> {
                         && let Ok(raw) = std::str::from_utf8(&prefix[..end])
                     {
                         if word == "bkmkstart" {
-                            self.bookmarks.insert(raw.trim().to_owned(), self.paragraphs.len() as u32);
+                            self.bookmarks
+                                .insert(raw.trim().to_owned(), self.paragraphs.len() as u32);
                         } else if let Some(field) = self.stack.last_mut() {
                             field.link = page_fields::hyperlink_field(&raw.replace("\\\\", "\\"));
                         }
                     }
                 }
                 "fldrslt" if self.state.link.is_some() => {
-                    self.state.result_start = Some((self.paragraphs.len() as u32, self.current.text.chars().count() as u32));
+                    self.state.result_start = Some((
+                        self.paragraphs.len() as u32,
+                        self.current.text.chars().count() as u32,
+                    ));
                 }
                 _ => {}
             }

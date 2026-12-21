@@ -23,8 +23,8 @@ use crate::package::Package;
 use crate::protocol::MAX_RICH_TEXT_RUNS;
 use crate::xml::{XmlEvent, parse_xml};
 
-use super::page_fields;
 use super::drawingml::{Chart, ChartDataLabel, ChartFill, ChartKind, ChartSeries};
+use super::page_fields;
 use super::{
     diamond_geometry, polygon_geometry as ppt_polygon_geometry,
     regular_polygon_geometry as ppt_regular_polygon_geometry,
@@ -4073,23 +4073,36 @@ fn parse_doc(
                 }
             }
         }
-        if let (Some(table), Some(names), Some(starts)) = (doc_table.as_deref(), fib.bookmark_names, fib.bookmark_starts)
-            && let (Ok(names), Ok(starts)) = (table_range(table, names, "DOC bookmark names"), table_range(table, starts, "DOC bookmark starts"))
-            && names.starts_with(&[0xff, 0xff]) && names.len() >= 6
+        if let (Some(table), Some(names), Some(starts)) = (
+            doc_table.as_deref(),
+            fib.bookmark_names,
+            fib.bookmark_starts,
+        ) && let (Ok(names), Ok(starts)) = (
+            table_range(table, names, "DOC bookmark names"),
+            table_range(table, starts, "DOC bookmark starts"),
+        ) && names.starts_with(&[0xff, 0xff])
+            && names.len() >= 6
         {
             let count = u16::from_le_bytes([names[2], names[3]]) as usize;
             let extra = u16::from_le_bytes([names[4], names[5]]) as usize;
             let mut cursor = 6;
             for i in 0..count.min(limits.max_document_objects) {
-                let Ok(len) = read_u16(names, cursor, DOC_STREAM) else { break };
+                let Ok(len) = read_u16(names, cursor, DOC_STREAM) else {
+                    break;
+                };
                 cursor += 2;
                 let end = cursor + usize::from(len) * 2;
-                let Some(bytes) = names.get(cursor..end) else { break };
+                let Some(bytes) = names.get(cursor..end) else {
+                    break;
+                };
                 cursor = end + extra;
-                let Ok(cp) = read_u32(starts, i * 4, DOC_STREAM) else { break };
+                let Ok(cp) = read_u32(starts, i * 4, DOC_STREAM) else {
+                    break;
+                };
                 let key = paragraphs.partition_point(|paragraph| paragraph.cp_end <= cp);
                 if let Some(paragraph) = paragraphs.get(key)
-                    && cp >= paragraph.cp_start && bytes.len() <= 4096
+                    && cp >= paragraph.cp_start
+                    && bytes.len() <= 4096
                     && let Ok(name) = decode_ppt_utf16(bytes)
                 {
                     bookmarks.insert(name, paragraph.cp_start);
@@ -4112,12 +4125,20 @@ fn parse_doc(
         document,
         object_limit: limits.max_document_objects,
     };
-    page_fields::resolve_text_links(&mut scene.objects, &bookmarks, &links, limits.max_document_objects, |object| {
-        match object.source.locator {
-            SourceLocator::Legacy { kind: "paragraph", text_range: Some((start, _)), .. } => Some(start),
+    page_fields::resolve_text_links(
+        &mut scene.objects,
+        &bookmarks,
+        &links,
+        limits.max_document_objects,
+        |object| match object.source.locator {
+            SourceLocator::Legacy {
+                kind: "paragraph",
+                text_range: Some((start, _)),
+                ..
+            } => Some(start),
             _ => None,
-        }
-    });
+        },
+    );
     render_doc_headers(&mut scene, &sections, &inline_images, font_metrics)?;
     Ok(scene.finish())
 }
@@ -5027,8 +5048,14 @@ fn parse_fib(word: &[u8]) -> Result<FibInfo, Diagnostic> {
             .then(|| fib_fc_lcb_pair(word, cursor, 15))
             .transpose()?
             .flatten(),
-        bookmark_names: (pair_count > 21).then(|| fib_fc_lcb_pair(word, cursor, 21)).transpose()?.flatten(),
-        bookmark_starts: (pair_count > 22).then(|| fib_fc_lcb_pair(word, cursor, 22)).transpose()?.flatten(),
+        bookmark_names: (pair_count > 21)
+            .then(|| fib_fc_lcb_pair(word, cursor, 21))
+            .transpose()?
+            .flatten(),
+        bookmark_starts: (pair_count > 22)
+            .then(|| fib_fc_lcb_pair(word, cursor, 22))
+            .transpose()?
+            .flatten(),
         dop: (pair_count > 31)
             .then(|| fib_fc_lcb_pair(word, cursor, 31))
             .transpose()?
@@ -8526,7 +8553,11 @@ impl ParagraphCollector {
             '\u{14}' => {
                 if let Some((instruction, result)) = self.field_results.last_mut() {
                     let key = paragraph.cp_start as u32;
-                    let start = if instruction.is_empty() { 0 } else { self.current.chars().count() as u32 };
+                    let start = if instruction.is_empty() {
+                        0
+                    } else {
+                        self.current.chars().count() as u32
+                    };
                     *result = Some((key, start));
                 }
                 self.controls_omitted = true;
@@ -8539,9 +8570,14 @@ impl ParagraphCollector {
                 {
                     let end = self.current.chars().count() as u32;
                     if start < end {
-                        self.links.entry(key).or_default().push(page_fields::TextLink {
-                            target, start: key.saturating_add(start), end: key.saturating_add(end),
-                        });
+                        self.links
+                            .entry(key)
+                            .or_default()
+                            .push(page_fields::TextLink {
+                                target,
+                                start: key.saturating_add(start),
+                                end: key.saturating_add(end),
+                            });
                     }
                 }
                 self.controls_omitted = true;
@@ -8610,7 +8646,9 @@ impl ParagraphCollector {
     }
 
     fn field_text_visible(&self) -> bool {
-        self.field_results.iter().all(|(_, result)| result.is_some())
+        self.field_results
+            .iter()
+            .all(|(_, result)| result.is_some())
     }
 
     fn append(
@@ -13455,13 +13493,19 @@ fn parse_ppt_external_object_list(
             let mut target = String::new();
             let mut location = String::new();
             while child < record.body_end {
-                let Ok(atom) = ppt_record_at(bytes, child, record.body_end, state.limits) else { break };
+                let Ok(atom) = ppt_record_at(bytes, child, record.body_end, state.limits) else {
+                    break;
+                };
                 consume_ppt_record(&mut state.record_count, state.limits)?;
                 let data = &bytes[atom.body_start..atom.body_end];
                 match atom.record_type {
-                    RT_EXTERNAL_HYPERLINK_ATOM if data.len() == 4 => id = read_u32(data, 0, PPT_STREAM).ok(),
+                    RT_EXTERNAL_HYPERLINK_ATOM if data.len() == 4 => {
+                        id = read_u32(data, 0, PPT_STREAM).ok()
+                    }
                     RT_CSTRING if data.len() <= 4096 => {
-                        let Ok(value) = decode_ppt_utf16(data) else { break };
+                        let Ok(value) = decode_ppt_utf16(data) else {
+                            break;
+                        };
                         let value = value.trim_end_matches('\0').to_owned();
                         match atom.instance() {
                             1 => target = value,
@@ -13473,7 +13517,9 @@ fn parse_ppt_external_object_list(
                 }
                 child = atom.body_end;
             }
-            if let Some(id) = id && state.hyperlinks.len() < state.limits.max_document_objects {
+            if let Some(id) = id
+                && state.hyperlinks.len() < state.limits.max_document_objects
+            {
                 state.hyperlinks.entry(id).or_insert((target, location));
             }
         } else if record.record_type == RT_EXTERNAL_WAV_AUDIO_EMBEDDED
@@ -16564,7 +16610,9 @@ fn parse_ppt_shape(
                     ppt_external_object_id(bytes, record, limits)?.or(external_object_id);
                 let mut child = record.body_start;
                 while child < record.body_end {
-                    let Ok(info) = ppt_record_at(bytes, child, record.body_end, limits) else { break };
+                    let Ok(info) = ppt_record_at(bytes, child, record.body_end, limits) else {
+                        break;
+                    };
                     if info.record_type == RT_INTERACTIVE_INFO && info.instance() == 0 {
                         hyperlink_id = ppt_hyperlink_info(bytes, info, limits).map(|(id, _)| id);
                         break;
@@ -19547,7 +19595,11 @@ fn materialize_ppt(
             return crate::model::PptxAction::web(url);
         }
         let slide_id = location.split(',').next()?.trim().parse::<u32>().ok()?;
-        state.slide_indices.get(&slide_id).copied().map(crate::model::PptxAction::navigate)
+        state
+            .slide_indices
+            .get(&slide_id)
+            .copied()
+            .map(crate::model::PptxAction::navigate)
     };
     for (slide_index, mut slide) in state.slides.into_iter().enumerate() {
         let mut materialized_drawings = Vec::with_capacity(slide.drawings.len());
@@ -19684,7 +19736,9 @@ fn materialize_ppt(
                 ),
                 visual: drawing.visual,
             })?;
-            if let SourceLocator::Legacy { action, .. } = &mut document.objects[index].source.locator {
+            if let SourceLocator::Legacy { action, .. } =
+                &mut document.objects[index].source.locator
+            {
                 *action = drawing.hyperlink_id.and_then(hyperlink_action);
             }
         }
@@ -19772,16 +19826,29 @@ fn materialize_ppt(
                 },
             })?;
             for range in text.hyperlink_ranges {
-                let Some(click) = hyperlink_action(range.id) else { continue };
+                let Some(click) = hyperlink_action(range.id) else {
+                    continue;
+                };
                 let mut source = document.objects[index].source.clone();
-                if let SourceLocator::Legacy { action, kind, text_range, .. } = &mut source.locator {
+                if let SourceLocator::Legacy {
+                    action,
+                    kind,
+                    text_range,
+                    ..
+                } = &mut source.locator
+                {
                     *action = Some(click);
                     if range.begin == 0 && range.end == text_length as usize {
                         document.objects[index].source = source;
                     } else {
                         *kind = "hyperlink";
                         *text_range = Some((range.begin as u32, range.end as u32));
-                        page_fields::push_link_region(&mut document.objects, index, source, state.limits.max_document_objects);
+                        page_fields::push_link_region(
+                            &mut document.objects,
+                            index,
+                            source,
+                            state.limits.max_document_objects,
+                        );
                     }
                 }
             }
@@ -24459,39 +24526,63 @@ mod tests {
         let bytes = include_bytes!("../../tests/fixtures/document-links.ppt");
         let document = detect_and_parse(bytes, Limits::default()).unwrap().unwrap();
         for (kind, target) in [("hyperlink", "https://example.com/docs"), ("command", "1")] {
-            assert!(document.objects.iter().any(|o| o.unit_index == 0 && matches!(&o.source.locator,
-                SourceLocator::Legacy { action: Some(a), .. }
-                    if a.kind == kind && a.target.as_deref() == Some(target)
-            )), "missing {kind} -> {target}");
+            assert!(
+                document.objects.iter().any(|o| o.unit_index == 0
+                    && matches!(&o.source.locator,
+                        SourceLocator::Legacy { action: Some(a), .. }
+                            if a.kind == kind && a.target.as_deref() == Some(target)
+                    )),
+                "missing {kind} -> {target}"
+            );
         }
     }
 
     #[test]
     fn binary_hyperlinks_preserve_ppt_reference_and_character_range() {
         let mut entry = ppt_record(0, RT_EXTERNAL_HYPERLINK_ATOM, &14_u32.to_le_bytes());
-        let url = "https://example.org/test".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let url = "https://example.org/test"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
         entry.extend(ppt_record(1 << 4, RT_CSTRING, &url));
-        let links = ppt_record(0x000f, RT_EXTERNAL_OBJECT_LIST, &ppt_record(0x000f, RT_EXTERNAL_HYPERLINK, &entry));
+        let links = ppt_record(
+            0x000f,
+            RT_EXTERNAL_OBJECT_LIST,
+            &ppt_record(0x000f, RT_EXTERNAL_HYPERLINK, &entry),
+        );
         let mut interactive = [0u8; 16];
         interactive[4..8].copy_from_slice(&14_u32.to_le_bytes());
         interactive[8] = 4;
         interactive[12] = 8;
         let mut textbox = ppt_record(0, RT_TEXT_HEADER_ATOM, &4_u32.to_le_bytes());
         textbox.extend(ppt_text_record("Click HERE now"));
-        textbox.extend(ppt_record(0x000f, RT_INTERACTIVE_INFO, &ppt_record(0, RT_INTERACTIVE_INFO_ATOM, &interactive)));
+        textbox.extend(ppt_record(
+            0x000f,
+            RT_INTERACTIVE_INFO,
+            &ppt_record(0, RT_INTERACTIVE_INFO_ATOM, &interactive),
+        ));
         let range = [6_i32.to_le_bytes(), 9_i32.to_le_bytes()].concat();
         textbox.extend(ppt_record(0, RT_TEXT_INTERACTIVE_INFO_ATOM, &range));
         let mut body = ppt_record((1 << 4) | 2, OFFICE_ART_SP, &[0; 8]);
-        let anchor = [600_i16, 300, 3600, 1200].into_iter().flat_map(i16::to_le_bytes).collect::<Vec<_>>();
+        let anchor = [600_i16, 300, 3600, 1200]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect::<Vec<_>>();
         body.extend(ppt_record(0, OFFICE_ART_CLIENT_ANCHOR, &anchor));
         body.extend(ppt_record(0x000f, OFFICE_ART_CLIENT_TEXTBOX, &textbox));
         let shape = ppt_record(0x000f, OFFICE_ART_SP_CONTAINER, &body);
-        let (mut ppt, mut user) = minimal_ppt_payloads_with_document_records(None, "0", &[links], &[shape]);
+        let (mut ppt, mut user) =
+            minimal_ppt_payloads_with_document_records(None, "0", &[links], &[shape]);
         ppt.resize(CFB_MINI_STREAM_CUTOFF, 0);
         user.resize(CFB_MINI_STREAM_CUTOFF, 0);
         let cfb = build_cfb(&[(PPT_STREAM, ppt), (PPT_CURRENT_USER_STREAM, user)]);
         let document = detect_and_parse(&cfb, Limits::default()).unwrap().unwrap();
-        assert!(document.objects.iter().any(|o| o.text.as_deref() == Some("Click HERE now")));
+        assert!(
+            document
+                .objects
+                .iter()
+                .any(|o| o.text.as_deref() == Some("Click HERE now"))
+        );
         assert!(document.objects.iter().any(|o| matches!(&o.source.locator,
             SourceLocator::Legacy { text_range: Some((6, 10)), action: Some(a), .. }
                 if a.target.as_deref() == Some("https://example.org/test")

@@ -2960,8 +2960,13 @@ fn reserve_note_text(
     })
 }
 
-fn attach_slide_links(objects: &mut Vec<Object>, first: usize, links: &mut Vec<(usize, usize, crate::model::PptxAction)>,
-    container: Option<crate::model::PptxAction>, limit: usize) {
+fn attach_slide_links(
+    objects: &mut Vec<Object>,
+    first: usize,
+    links: &mut Vec<(usize, usize, crate::model::PptxAction)>,
+    container: Option<crate::model::PptxAction>,
+    limit: usize,
+) {
     if let Some(link) = container {
         for object in &mut objects[first..] {
             if let SourceLocator::OdpElement { action, .. } = &mut object.source.locator {
@@ -2969,7 +2974,9 @@ fn attach_slide_links(objects: &mut Vec<Object>, first: usize, links: &mut Vec<(
             }
         }
     }
-    if links.is_empty() { return; }
+    if links.is_empty() {
+        return;
+    }
     let Some(index) = (first..objects.len()).find(|&i| objects[i].text.is_some()) else {
         links.clear();
         return;

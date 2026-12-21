@@ -2735,14 +2735,27 @@ fn parse_story_xml(
     if story.is_none() {
         resolve_odf_page_fields(&mut objects, page_count, &page_number_starts);
     }
-    page_fields::resolve_text_links(&mut objects, &bookmarks, &links, limits.max_document_objects, |object| {
-        // Body paragraph segments retain the logical paragraph index in z even across soft page breaks.
-        match &object.source.locator {
-            SourceLocator::Odt { kind: "text-range", path, .. }
-                if path.starts_with("/office:document-content/office:body/office:text/text:p[") => u32::try_from(object.z).ok(),
-            _ => None,
-        }
-    });
+    page_fields::resolve_text_links(
+        &mut objects,
+        &bookmarks,
+        &links,
+        limits.max_document_objects,
+        |object| {
+            // Body paragraph segments retain the logical paragraph index in z even across soft page breaks.
+            match &object.source.locator {
+                SourceLocator::Odt {
+                    kind: "text-range",
+                    path,
+                    ..
+                } if path
+                    .starts_with("/office:document-content/office:body/office:text/text:p[") =>
+                {
+                    u32::try_from(object.z).ok()
+                }
+                _ => None,
+            }
+        },
+    );
     Ok(ParsedContent {
         materialized_image_bytes,
         units,
@@ -9860,7 +9873,11 @@ mod tests {
             SourceLocator::Odt { text_range: Some((7, 10)), action: Some(a), .. }
                 if a.target.as_deref() == Some("https://example.org/test")
         )));
-        let target = document.objects.iter().find(|o| o.text.as_deref() == Some("Target")).unwrap();
+        let target = document
+            .objects
+            .iter()
+            .find(|o| o.text.as_deref() == Some("Target"))
+            .unwrap();
         assert!(document.objects.iter().any(|o| matches!(&o.source.locator,
             SourceLocator::Odt { action: Some(a), .. }
                 if a.action.as_deref() == Some("reveal") && a.target.as_ref() == Some(&target.stable_id)

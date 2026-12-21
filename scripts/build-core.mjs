@@ -102,6 +102,10 @@ for (const build of builds) {
     args.push("--no-default-features", "--features", build.features);
   }
   args.push("--", "-D", "dead_code");
+  // Limit duplicate inlined code in the two largest parsers. A single size
+  // pass keeps both packs within budget without changing Rust's speed profile.
+  const compact = build.features === undefined || build.features === "iwork-formats,pdf-formats";
+  if (compact) args.push("-C", "llvm-args=-inline-threshold=25");
   const cargo = spawnSync(cargoCommand, args, {
     cwd: root,
     stdio: "inherit",
@@ -122,9 +126,10 @@ for (const build of builds) {
   const wasmOpt = spawnSync(
     wasmOptCommand,
     [
-      "-O3",
+      compact ? "-Oz" : "-O3",
       "--enable-bulk-memory",
       "--enable-nontrapping-float-to-int",
+      ...(compact ? ["--reorder-functions", "--reorder-locals"] : []),
       input,
       "-o",
       output,
@@ -132,13 +137,4 @@ for (const build of builds) {
     { cwd: root, stdio: "inherit" },
   );
   if (wasmOpt.status !== 0) process.exit(wasmOpt.status ?? 1);
-  if (build.features === undefined) {
-    // Put frequently referenced functions and locals at the shortest Wasm indices.
-    const sizeOpt = spawnSync(wasmOptCommand, [
-      "-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int",
-      "--reorder-functions", "--reorder-locals",
-      output, "-o", output,
-    ], { cwd: root, stdio: "inherit" });
-    if (sizeOpt.status !== 0) process.exit(sizeOpt.status ?? 1);
-  }
 }

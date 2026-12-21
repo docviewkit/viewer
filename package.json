@@ -1,6 +1,6 @@
 {
   "name": "@docviewkit/sdk",
-  "version": "0.2.88",
+  "version": "0.2.89",
   "private": true,
   "description": "Frontend-local Office, PDF and OFD viewer with independently lazy-loaded format packs",
   "type": "module",
