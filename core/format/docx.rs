@@ -24789,51 +24789,111 @@ impl Layout<'_> {
         Ok(())
     }
 
+    fn split_cells<'a>(
+        &self,
+        row: &'a Row,
+        column_edges: &[f32],
+        horizontal_spans: &HashMap<(u32, u32), u32>,
+        horizontal_continuations: &HashSet<(u32, u32)>,
+        cell_margins: CellMargins,
+    ) -> Result<Vec<SplitCell<'a>>, Diagnostic> {
+        let mut cells = Vec::new();
+        let mut column = 0_u32;
+        let mut budget = self
+            .limits
+            .max_document_objects
+            .saturating_sub(self.objects.len());
+        for cell in &row.cells {
+            let key = (row.index, column);
+            let source_end = column
+                .checked_add(cell.grid_span)
+                .ok_or_else(|| format_error(&self.part, "table cell span overflow"))?;
+            if horizontal_continuations.contains(&key) {
+                column = source_end;
+                continue;
+            }
+            let end = column
+                .checked_add(
+                    horizontal_spans
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(cell.grid_span),
+                )
+                .filter(|&end| (end as usize) < column_edges.len())
+                .ok_or_else(|| format_error(&self.part, "table row exceeds its column grid"))?;
+            let x = column_edges[column as usize];
+            let width = column_edges[end as usize] - x;
+            let margins = cell.content_margins(cell_margins);
+            let inner_width = (width - margins.left - margins.right).max(1.0);
+            let mut lines = Vec::new();
+            let mut content_height = 0.0;
+            for (i, paragraph) in cell.paragraphs().enumerate() {
+                if cell.hides_end_marker(i, paragraph) {
+                    continue;
+                }
+                let height = paragraph.effective_line_height(self.font_metrics);
+                let ranges = paragraph_line_ranges(
+                    paragraph,
+                    paragraph.layout_width(inner_width),
+                    self.font_metrics,
+                );
+                budget = budget
+                    .checked_sub(ranges.len())
+                    .ok_or_else(|| object_limit(&self.part))?;
+                let top = margins.top + content_height + paragraph.before;
+                content_height += paragraph.before + ranges.len() as f32 * height + paragraph.after;
+                for (index, range) in ranges.into_iter().enumerate() {
+                    lines.push(SplitLine {
+                        paragraph,
+                        range,
+                        index: index as u32,
+                        top: top + index as f32 * height,
+                        height,
+                    });
+                }
+            }
+            cells.push(SplitCell {
+                cell,
+                column,
+                x,
+                width,
+                right_edge: end as usize + 1 == column_edges.len(),
+                margins,
+                content_height,
+                end: lines.len(),
+                lines,
+                next: 0,
+                offset: 0.0,
+            });
+            column = source_end;
+        }
+        Ok(cells)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn push_split_table_row_cells(
         &mut self,
         table: &Table,
         row: &Row,
         table_x: f32,
-        column_edges: &[f32],
-        horizontal_spans: &HashMap<(u32, u32), u32>,
-        horizontal_continuations: &HashSet<(u32, u32)>,
-        cell_margins: CellMargins,
-        border_color: u32,
-        border_width: f32,
-        border_compound: LineCompound,
+        cells: &mut [SplitCell<'_>],
         table_numeric_id: u32,
         table_stable_id: &str,
-        row_y: f32,
-        row_height: f32,
-        fragment_start: f32,
         fragment_height: f32,
         fragment_index: u32,
+        first: bool,
+        last: bool,
         repeated: bool,
     ) -> Result<(), Diagnostic> {
+        let row_y = self.cursor_y;
         let unit_index = self
             .unit_index
             .ok_or_else(|| format_error(&self.part, "DOCX layout has no active page"))?;
-        let mut column = 0_u32;
-        for cell in &row.cells {
-            let cell_margins = cell.content_margins(cell_margins);
-            let source_end_column = column
-                .checked_add(cell.grid_span)
-                .ok_or_else(|| format_error(&self.part, "table cell span overflow"))?;
-            let end_column = column
-                .checked_add(
-                    horizontal_spans
-                        .get(&(row.index, column))
-                        .copied()
-                        .unwrap_or(cell.grid_span),
-                )
-                .ok_or_else(|| format_error(&self.part, "table cell merge span overflow"))?;
-            if horizontal_continuations.contains(&(row.index, column)) {
-                column = source_end_column;
-                continue;
-            }
-            let x = table_x + column_edges[column as usize];
-            let width = column_edges[end_column as usize] - column_edges[column as usize];
+        for layout in cells {
+            let cell = layout.cell;
+            let column = layout.column;
+            let x = table_x + layout.x;
+            let width = layout.width;
             let cell_stable_id = format!(
                 "{table_stable_id}:row:{}:column:{column}:fragment:{fragment_index}",
                 row.index
@@ -24844,13 +24904,8 @@ impl Layout<'_> {
                 width,
                 height: fragment_height,
             };
-            let borders = table.cell_borders(
-                cell,
-                row.index as usize,
-                1,
-                column,
-                end_column as usize + 1 == column_edges.len(),
-            );
+            let borders =
+                table.cell_borders(cell, row.index as usize, 1, column, layout.right_edge);
             let cell_numeric_id = self.push_object(Object {
                 numeric_id: 0,
                 parent_numeric_id: Some(table_numeric_id),
@@ -24877,9 +24932,9 @@ impl Layout<'_> {
                 },
                 visual: table_cell_visual(
                     cell.fill.clone(),
-                    border_color,
-                    border_width,
-                    border_compound,
+                    table.border_color,
+                    table.border_width,
+                    table.border_compound,
                     &borders,
                 ),
             })?;
@@ -24894,83 +24949,79 @@ impl Layout<'_> {
                 column,
                 [
                     row.index == 0,
-                    end_column as usize + 1 == column_edges.len(),
+                    layout.right_edge,
                     row.index as usize + 1 >= table.rows.len(),
                     column == 0,
                 ],
-                fragment_start <= 0.01,
-                fragment_start + fragment_height + 0.01 >= row_height,
+                first,
+                last,
             )?;
-            let inner_width = (width - cell_margins.left - cell_margins.right).max(1.0);
-            let content_height = measure_cell_content_height(cell, inner_width, self.font_metrics)?;
-            // Split cells flow from their first line. Vertical alignment applies
-            // inside the first fragment if it contains that cell's whole text.
-            let align_offset = if fragment_start == 0.0 {
+            let margins = layout.margins;
+            let align_offset = if first {
                 cell_vertical_offset(
                     cell.vertical_align,
                     fragment_height,
-                    content_height,
-                    cell_margins,
+                    layout.content_height,
+                    margins,
                 )
             } else {
                 0.0
             };
-            let mut content_y = cell_margins.top;
-            for (paragraph_index, paragraph) in cell.paragraphs().enumerate() {
-                let text_width = paragraph.layout_width(inner_width);
-                let line_height = paragraph.effective_line_height(self.font_metrics);
-                content_y += paragraph.before;
-                for (line_index, (start, end)) in
-                    paragraph_line_ranges(paragraph, text_width, self.font_metrics)
-                        .into_iter()
-                        .enumerate()
-                {
-                    let line_top = content_y + line_index as f32 * line_height;
-                    if line_top + 0.01 >= fragment_start
-                        && line_top + line_height <= fragment_start + fragment_height + 0.01
-                    {
-                        let text = slice_chars(&paragraph.text, start, end);
-                        let numeric_id = self.push_paragraph_object(
-                            paragraph,
-                            text,
-                            start,
-                            end,
-                            u32::try_from(line_index).unwrap_or(u32::MAX),
-                            row_y + line_top - fragment_start + align_offset,
-                            line_height,
-                            Some((cell_numeric_id, cell_stable_id.clone())),
-                            Some((row.index, column)),
-                        )?;
-                        let object = &mut self.objects[numeric_id as usize];
-                        if repeated {
-                            object.stable_id =
-                                format!("{}:table-fragment:{fragment_index}", object.stable_id);
-                        }
-                        object.bounds.x = x + cell_margins.left + paragraph.layout_origin();
-                        object.bounds.width = text_width;
+            let inner_width = (width - margins.left - margins.right).max(1.0);
+            for line in &layout.lines[layout.next..layout.end] {
+                let paragraph = line.paragraph;
+                let (start, end) = line.range;
+                let mut y = row_y + line.top - layout.offset + align_offset;
+                let mut height = line.height;
+                // Clamp only an indivisible line or its spacing on a fresh page.
+                if y + height > row_y + fragment_height + 0.01 {
+                    if repeated {
+                        continue;
+                    }
+                    height = height.min(fragment_height);
+                    y = row_y + fragment_height - height;
+                    if !self.layout_clamp_reported {
+                        self.diagnostics.push(
+                            Diagnostic::warning(
+                                DiagnosticCode::LayoutBudgetExceeded,
+                                Phase::Layout,
+                                Fidelity::Approximate,
+                                "oversized DOCX table line or spacing was clipped",
+                            )
+                            .in_part(&self.part),
+                        );
+                        self.layout_clamp_reported = true;
                     }
                 }
-                content_y += paragraph_line_ranges(paragraph, text_width, self.font_metrics).len()
-                    as f32
-                    * line_height;
-                if paragraph_index + 1 < cell.blocks.len() {
-                    content_y += paragraph.after;
+                let numeric_id = self.push_paragraph_object(
+                    paragraph,
+                    slice_chars(&paragraph.text, start, end),
+                    start,
+                    end,
+                    line.index,
+                    y,
+                    height,
+                    Some((cell_numeric_id, cell_stable_id.clone())),
+                    Some((row.index, column)),
+                )?;
+                let object = &mut self.objects[numeric_id as usize];
+                if repeated {
+                    object.stable_id =
+                        format!("{}:table-fragment:{fragment_index}", object.stable_id);
                 }
+                object.bounds.x = x + margins.left + paragraph.layout_origin();
+                object.bounds.width = paragraph.layout_width(inner_width);
             }
-            column = source_end_column;
+            layout.advance(fragment_height);
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn ensure_table_fragment(
         &mut self,
         table_index: u32,
         table_x: f32,
         table_width: f32,
-        _border_color: u32,
-        _border_width: f32,
-        _border_compound: LineCompound,
         fragment_index: u32,
         fragment: &mut Option<(usize, u32, String, f32)>,
     ) -> Result<(usize, u32, String, f32), Diagnostic> {
@@ -25016,52 +25067,6 @@ impl Layout<'_> {
         let result = (numeric_id as usize, numeric_id, stable_id, y);
         fragment.replace(result.clone());
         Ok(result)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn push_repeated_table_headers(
-        &mut self,
-        table: &Table,
-        headers: &[(Row, f32, CellMargins)],
-        table_x: f32,
-        column_edges: &[f32],
-        horizontal_spans: &HashMap<(u32, u32), u32>,
-        horizontal_continuations: &HashSet<(u32, u32)>,
-        border_color: u32,
-        border_width: f32,
-        border_compound: LineCompound,
-        table_numeric_id: u32,
-        table_stable_id: &str,
-        table_object_index: usize,
-        fragment_y: f32,
-        fragment_index: u32,
-    ) -> Result<(), Diagnostic> {
-        for (header, height, cell_margins) in headers {
-            self.push_split_table_row_cells(
-                table,
-                header,
-                table_x,
-                column_edges,
-                horizontal_spans,
-                horizontal_continuations,
-                *cell_margins,
-                border_color,
-                border_width,
-                border_compound,
-                table_numeric_id,
-                table_stable_id,
-                self.cursor_y,
-                *height,
-                0.0,
-                *height,
-                fragment_index,
-                true,
-            )?;
-            self.cursor_y += height;
-            self.page_has_content = true;
-            self.objects[table_object_index].bounds.height = self.cursor_y - fragment_y;
-        }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -25655,19 +25660,53 @@ impl Layout<'_> {
             .borders
             .bottom
             .map_or(table.border_width, |border| border.width);
-        let outer_border_compound = table
-            .borders
-            .bottom
-            .map_or(table.border_compound, DocxBorder::compound);
-        let repeated_headers = table
+        let header_count = table
             .rows
             .iter()
-            .zip(row_heights.iter().copied())
-            .zip(row_cell_margins.iter().copied())
-            .take_while(|((row, _), _)| row.repeat_header)
-            .map(|((row, height), cell_margins)| (row.clone(), height, cell_margins))
-            .collect::<Vec<_>>();
-        let mut repeat_headers = false;
+            .take_while(|row| row.repeat_header)
+            .count();
+        let header_height = row_heights[..header_count].iter().sum::<f32>();
+        let initial_column_x = self.column_x();
+        let start_fragment = |layout: &mut Self,
+                              fragment: &mut Option<(usize, u32, String, f32)>,
+                              index: u32,
+                              row_position: usize,
+                              required: f32| {
+            let x = table_x + (layout.column_x() - initial_column_x);
+            let repeat = fragment.is_none()
+                && index > 0
+                && row_position >= header_count
+                && header_height + required <= layout.available_height() + 0.01;
+            let result =
+                layout.ensure_table_fragment(table.index, x, table_width, index, fragment)?;
+            if repeat {
+                for (i, header) in table.rows[..header_count].iter().enumerate() {
+                    let mut cells = layout.split_cells(
+                        header,
+                        &column_edges,
+                        &horizontal_spans,
+                        &horizontal_continuations,
+                        row_cell_margins[i],
+                    )?;
+                    layout.push_split_table_row_cells(
+                        &table,
+                        header,
+                        x,
+                        &mut cells,
+                        result.1,
+                        &result.2,
+                        row_heights[i],
+                        index,
+                        true,
+                        true,
+                        true,
+                    )?;
+                    layout.cursor_y += row_heights[i];
+                    layout.page_has_content = true;
+                }
+            }
+            Ok::<_, Diagnostic>(result)
+        };
         let mut pending_rows = Vec::new();
         let flush_rows = |layout: &mut Self,
                           rows: &mut Vec<(usize, f32, f32)>,
@@ -25702,113 +25741,84 @@ impl Layout<'_> {
             } else {
                 row_height_with_bottom_border
             };
-            let cell_margins = row_cell_margins[row_position];
-            let split_context = RowSplitContext {
-                column_edges: &column_edges,
-                horizontal_spans: &horizontal_spans,
-                horizontal_continuations: &horizontal_continuations,
-                cell_margins,
-                font_metrics: self.font_metrics,
-            };
+            let page_height = self.body_content_height();
+            let oversized = row_height > page_height;
+            let available = self.available_height();
+            let may_split = oversized
+                || (self.page_has_content
+                    && row_height > available
+                    && !keep_with_next[row_position]
+                    && row.minimum_height <= available);
             if position.is_none()
-                && self.page_has_content
-                && required_row_height > self.available_height()
-                && !keep_with_next[row_position]
-                && row_can_split(&row)
-                && (row_height > self.body_content_height()
-                    || (row.minimum_height <= self.available_height()
-                        && split_row_fragment_height(
-                            &row,
-                            row_height,
-                            0.0,
-                            self.available_height(),
-                            split_context,
-                        )?
-                        .1))
+                && may_split
+                && row_can_split(row)
+                && let mut cells = self.split_cells(
+                    row,
+                    &column_edges,
+                    &horizontal_spans,
+                    &horizontal_continuations,
+                    row_cell_margins[row_position],
+                )?
+                && cells
+                    .iter()
+                    .any(|cell| cell.needs_split(available, page_height, oversized))
             {
                 flush_rows(self, &mut pending_rows, &fragment, fragment_index)?;
-                let mut row_offset = 0.0_f32;
-                while row_offset + 0.01 < row_height {
-                    if self.available_height() <= 0.5 {
-                        fragment = None;
-                        self.next_column_or_page()?;
-                        fragment_index = fragment_index.checked_add(1).ok_or_else(|| {
-                            format_error(&self.part, "table fragment count overflow")
-                        })?;
-                        repeat_headers = true;
-                    }
-                    let (table_object_index, table_numeric_id, table_stable_id, fragment_y) = self
-                        .ensure_table_fragment(
-                            table.index,
-                            table_x,
-                            table_width,
-                            table.border_color,
-                            outer_border_width,
-                            outer_border_compound,
-                            fragment_index,
-                            &mut fragment,
-                        )?;
-                    if repeat_headers {
-                        if row.index >= repeated_headers.len() as u32 {
-                            self.push_repeated_table_headers(
-                                &table,
-                                &repeated_headers,
-                                table_x,
-                                &column_edges,
-                                &horizontal_spans,
-                                &horizontal_continuations,
-                                table.border_color,
-                                table.border_width,
-                                table.border_compound,
-                                table_numeric_id,
-                                &table_stable_id,
-                                table_object_index,
-                                fragment_y,
-                                fragment_index,
-                            )?;
+                let mut minimum = row.minimum_height.min(page_height);
+                let mut first = true;
+                loop {
+                    // Don't repeat a header that leaves no room for the next text line.
+                    let required = cells
+                        .iter()
+                        .filter_map(SplitCell::next_bottom)
+                        .fold(0.0, f32::max);
+                    if !first
+                        || (self.page_has_content
+                            && !cells
+                                .iter()
+                                .filter_map(SplitCell::next_bottom)
+                                .any(|h| h <= self.available_height() + 0.01))
+                    {
+                        if fragment.take().is_some() {
+                            fragment_index = fragment_index.checked_add(1).ok_or_else(|| {
+                                format_error(&self.part, "table fragment count overflow")
+                            })?;
                         }
-                        repeat_headers = false;
+                        self.next_column_or_page()?;
                     }
-                    let (fragment_height, _) = split_row_fragment_height(
-                        &row,
-                        row_height,
-                        row_offset,
-                        self.available_height(),
-                        split_context,
-                    )?;
-                    let row_y = self.cursor_y;
+                    let fresh = !self.page_has_content;
+                    let (table_object_index, table_numeric_id, table_stable_id, fragment_y) =
+                        start_fragment(
+                            self,
+                            &mut fragment,
+                            fragment_index,
+                            row_position,
+                            required,
+                        )?;
+                    let capacity = self.available_height().max(1.0);
+                    let (fragment_height, last) =
+                        split_fragment_height(&mut cells, capacity, minimum, fresh);
                     self.push_split_table_row_cells(
                         &table,
-                        &row,
-                        table_x,
-                        &column_edges,
-                        &horizontal_spans,
-                        &horizontal_continuations,
-                        cell_margins,
-                        table.border_color,
-                        table.border_width,
-                        table.border_compound,
+                        row,
+                        self.objects[table_object_index].bounds.x,
+                        &mut cells,
                         table_numeric_id,
                         &table_stable_id,
-                        row_y,
-                        row_height,
-                        row_offset,
                         fragment_height,
                         fragment_index,
+                        first,
+                        last,
                         false,
                     )?;
                     self.cursor_y += fragment_height;
                     self.page_has_content = true;
                     self.objects[table_object_index].bounds.height = self.cursor_y - fragment_y;
-                    row_offset += fragment_height;
-                    if row_offset + 0.01 < row_height {
-                        fragment = None;
-                        self.next_column_or_page()?;
-                        fragment_index = fragment_index.checked_add(1).ok_or_else(|| {
-                            format_error(&self.part, "table fragment count overflow")
-                        })?;
-                        repeat_headers = true;
+                    if last {
+                        break;
                     }
+                    first = false;
+                    minimum = (minimum - fragment_height).max(0.0);
                 }
                 continue;
             }
@@ -25826,7 +25836,6 @@ impl Layout<'_> {
                         .checked_add(1)
                         .ok_or_else(|| format_error(&self.part, "table fragment count overflow"))?;
                 }
-                repeat_headers = true;
             }
             let printable_height = self.body_content_height();
             let clipped_height = row_height.min(printable_height);
@@ -25854,39 +25863,13 @@ impl Layout<'_> {
                 self.ensure_vertical_space(clipped_height)?;
             }
 
-            let (table_object_index, table_numeric_id, table_stable_id, fragment_y) = self
-                .ensure_table_fragment(
-                    table.index,
-                    table_x,
-                    table_width,
-                    table.border_color,
-                    outer_border_width,
-                    outer_border_compound,
-                    fragment_index,
-                    &mut fragment,
-                )?;
-            if repeat_headers {
-                if row.index >= repeated_headers.len() as u32 {
-                    self.push_repeated_table_headers(
-                        &table,
-                        &repeated_headers,
-                        table_x,
-                        &column_edges,
-                        &horizontal_spans,
-                        &horizontal_continuations,
-                        table.border_color,
-                        table.border_width,
-                        table.border_compound,
-                        table_numeric_id,
-                        &table_stable_id,
-                        table_object_index,
-                        fragment_y,
-                        fragment_index,
-                    )?;
-                }
-                repeat_headers = false;
-            }
-
+            let (table_object_index, _, _, fragment_y) = start_fragment(
+                self,
+                &mut fragment,
+                fragment_index,
+                row_position,
+                clipped_height,
+            )?;
             pending_rows.push((row_position, self.cursor_y, clipped_height));
 
             self.cursor_y += clipped_height;
@@ -26866,90 +26849,110 @@ fn row_can_split(row: &Row) -> bool {
         })
 }
 
-#[derive(Clone, Copy)]
-struct RowSplitContext<'a> {
-    column_edges: &'a [f32],
-    horizontal_spans: &'a HashMap<(u32, u32), u32>,
-    horizontal_continuations: &'a HashSet<(u32, u32)>,
-    cell_margins: CellMargins,
-    font_metrics: &'a FontMetricTable,
+struct SplitLine<'a> {
+    paragraph: &'a Paragraph,
+    range: (u32, u32),
+    index: u32,
+    top: f32,
+    height: f32,
 }
 
-fn split_row_fragment_height(
-    row: &Row,
-    row_height: f32,
-    fragment_start: f32,
+struct SplitCell<'a> {
+    cell: &'a Cell,
+    column: u32,
+    x: f32,
+    width: f32,
+    right_edge: bool,
+    margins: CellMargins,
+    content_height: f32,
+    lines: Vec<SplitLine<'a>>,
+    next: usize,
+    end: usize,
+    offset: f32,
+}
+
+impl SplitCell<'_> {
+    fn needs_split(&self, available: f32, page_height: f32, oversized: bool) -> bool {
+        let Some(last) = self.lines.last() else {
+            return false;
+        };
+        let bottom = last.top + last.height;
+        if oversized {
+            // A large row minimum alone shouldn't create empty continuation pages.
+            bottom > page_height + 0.01
+        } else {
+            // Start a page-fitting row only if one cell has lines on both pages.
+            bottom > available + 0.01 && self.next_bottom().is_some_and(|h| h <= available + 0.01)
+        }
+    }
+
+    fn next_bottom(&self) -> Option<f32> {
+        self.lines
+            .get(self.next)
+            .map(|line| line.top - self.offset + line.height)
+    }
+
+    fn advance(&mut self, height: f32) {
+        if self.next < self.end {
+            let last = &self.lines[self.end - 1];
+            // Consume the full source extent even if an oversized line was clipped.
+            self.offset = self.offset.max(last.top + last.height - height);
+        }
+        self.next = self.end;
+        // The shared border may fall inside this cell's first deferred line.
+        // Resume at its top while preserving any remaining paragraph spacing.
+        self.offset += height;
+        if let Some(line) = self.lines.get(self.next) {
+            self.offset = self.offset.min(line.top);
+        }
+    }
+}
+
+fn split_fragment_height(
+    cells: &mut [SplitCell<'_>],
     capacity: f32,
-    context: RowSplitContext<'_>,
-) -> Result<(f32, bool), Diagnostic> {
-    let RowSplitContext {
-        column_edges,
-        horizontal_spans,
-        horizontal_continuations,
-        cell_margins,
-        font_metrics,
-    } = context;
-    let tentative_end = (fragment_start + capacity).min(row_height);
-    if tentative_end >= row_height {
-        return Ok((row_height - fragment_start, false));
-    }
-    let mut fragment_end = tentative_end;
-    let mut has_text_break = false;
-    let mut column = 0_usize;
-    for cell in &row.cells {
-        let cell_margins = cell.content_margins(cell_margins);
-        let source_end = column
-            .saturating_add(cell.grid_span as usize)
-            .min(column_edges.len() - 1);
-        if horizontal_continuations.contains(&(row.index, column as u32)) {
-            column = source_end;
-            continue;
-        }
-        let end = column
-            .saturating_add(
-                horizontal_spans
-                    .get(&(row.index, column as u32))
-                    .copied()
-                    .unwrap_or(cell.grid_span) as usize,
-            )
-            .min(column_edges.len() - 1);
-        let width =
-            (column_edges[end] - column_edges[column] - cell_margins.left - cell_margins.right)
-                .max(1.0);
-        let mut content_y = cell_margins.top;
-        let mut fits_line = false;
-        for (paragraph_index, paragraph) in cell.paragraphs().enumerate() {
-            let text_width = paragraph.layout_width(width);
-            let line_height = paragraph.effective_line_height(font_metrics);
-            content_y += paragraph.before;
-            let line_count = paragraph_line_ranges(paragraph, text_width, font_metrics).len();
-            for line_index in 0..line_count {
-                let line_top = content_y + line_index as f32 * line_height;
-                let line_bottom = line_top + line_height;
-                // Only start a page-fitting row on this page if actual lines
-                // of a cell can be distributed across both fragments.
-                if line_bottom <= tentative_end + 0.01 {
-                    fits_line = true;
-                } else if fits_line {
-                    has_text_break = true;
-                }
-                if line_top + 0.01 < fragment_end && line_bottom > fragment_end + 0.01 {
-                    fragment_end = fragment_end.min(line_top);
-                }
-            }
-            content_y += line_count as f32 * line_height;
-            if paragraph_index + 1 < cell.blocks.len() {
-                content_y += paragraph.after;
+    minimum: f32,
+    fresh: bool,
+) -> (f32, bool) {
+    let mut bottom = 0.0_f32;
+    let mut cut = capacity;
+    let mut remaining = minimum;
+    let mut last = true;
+    for cell in cells {
+        let lines = &cell.lines[cell.next..];
+        let count =
+            lines.partition_point(|line| line.top - cell.offset + line.height <= capacity + 0.01);
+        cell.end = cell.next + count;
+        if let Some(line) = lines.get(count) {
+            cut = cut.min(line.top - cell.offset);
+            if fresh && count == 0 {
+                // Even oversized spacing or a single tall line must make progress.
+                cell.end += 1;
+                bottom = capacity;
             }
         }
-        column = source_end;
+        if count > 0 {
+            let line = &lines[count - 1];
+            bottom = bottom.max(line.top - cell.offset + line.height);
+        }
+        last &= cell.end == cell.lines.len();
+        remaining = remaining
+            .max(cell.margins.top + cell.content_height + cell.margins.bottom - cell.offset);
     }
-    let height = if fragment_end <= fragment_start + 0.5 {
-        tentative_end - fragment_start
-    } else {
-        fragment_end - fragment_start
-    };
-    Ok((height, has_text_break))
+    // Match the line-fit tolerance. Adjacent lines can differ by a rounding
+    // error when computing the previous bottom and the next top.
+    let mut height = if last { remaining } else { cut };
+    if bottom > height + 0.01 {
+        height = bottom;
+    }
+    (
+        if height <= 0.5 {
+            capacity
+        } else {
+            height.min(capacity)
+        },
+        last,
+    )
 }
 
 fn measure_cell_content_height(
@@ -36340,6 +36343,162 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(labels, [(0, Some("1")), (1, Some("2"))]);
+    }
+
+    #[test]
+    fn split_table_cells_keep_complete_source_ranges_in_real_documents() {
+        for (bytes, index, expected) in [
+            (
+                include_bytes!("../../tests/fixtures/word-consumer-confidence.docx").as_slice(),
+                76,
+                "(to be completed only if there was a detection of lead or copper in the last sample set)",
+            ),
+            (
+                include_bytes!("../../tests/fixtures/complex0.docx").as_slice(),
+                394,
+                "B-",
+            ),
+        ] {
+            let package = Package::open(bytes, Limits::default()).unwrap();
+            let document = parse(&package, PART, Vec::new()).unwrap();
+            let mut text = String::new();
+            let mut first_page = None;
+            let mut last_page = 0;
+            for line in &document.objects {
+                let SourceLocator::Docx {
+                    kind: "paragraph",
+                    paragraph_index: Some(id),
+                    row: Some(_),
+                    text_range: Some((start, end)),
+                    ..
+                } = line.source.locator
+                else {
+                    continue;
+                };
+                if id != index {
+                    continue;
+                }
+                first_page.get_or_insert(line.unit_index);
+                last_page = line.unit_index;
+                assert_eq!(start as usize, text.chars().count());
+                text.push_str(line.text.as_deref().unwrap());
+                assert_eq!(end as usize, text.chars().count());
+                let cell = &document.objects[line.parent_numeric_id.unwrap() as usize];
+                assert_eq!(line.unit_index, cell.unit_index);
+                assert!(line.bounds.y >= cell.bounds.y - 0.01);
+                assert!(
+                    line.bounds.y + line.bounds.height <= cell.bounds.y + cell.bounds.height + 0.01
+                );
+            }
+            assert_eq!(text, expected);
+            assert!(last_page > first_page.unwrap());
+        }
+    }
+
+    #[test]
+    fn tall_table_headers_leave_room_for_body_lines_in_following_columns() {
+        let body = r#"<w:p><w:pPr><w:spacing w:line="300" w:lineRule="exact"/></w:pPr><w:r><w:t>Body</w:t></w:r></w:p>"#.repeat(10);
+        let xml = format!(
+            r#"<w:document xmlns:w="w"><w:body>
+              <w:tbl><w:tblGrid><w:gridCol w:w="1800"/></w:tblGrid>
+                <w:tr><w:trPr><w:tblHeader/><w:trHeight w:val="2450"/></w:trPr>
+                  <w:tc><w:p><w:r><w:t>Header</w:t></w:r></w:p></w:tc></w:tr>
+                <w:tr><w:tc>{body}</w:tc></w:tr>
+              </w:tbl>
+              <w:sectPr><w:pgSz w:w="4200" w:h="3000"/><w:pgMar w:top="150" w:right="150" w:bottom="150" w:left="150"/>
+                <w:cols w:num="2" w:space="225"/></w:sectPr>
+            </w:body></w:document>"#
+        );
+        let parsed =
+            parse_document_xml(xml.as_bytes(), Limits::default(), PART, Vec::new()).unwrap();
+        let document = layout_document(parsed, Limits::default(), PART).unwrap();
+        assert_eq!(document.units.len(), 2);
+        let lines = document
+            .objects
+            .iter()
+            .filter(|o| o.text.as_deref() == Some("Body"))
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 10);
+        assert!(
+            lines[..8]
+                .iter()
+                .all(|line| line.unit_index == 0 && line.bounds.x > 140.0)
+        );
+        assert!(
+            lines[8..]
+                .iter()
+                .all(|line| line.unit_index == 1 && line.bounds.x < 140.0)
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.bounds.y + line.bounds.height <= 190.01)
+        );
+    }
+
+    #[test]
+    fn oversized_table_line_advances_once_without_blank_continuations() {
+        let xml = br#"<w:document xmlns:w="w"><w:body>
+          <w:tbl><w:tblGrid><w:gridCol w:w="1800"/></w:tblGrid>
+            <w:tr><w:tc>
+              <w:p><w:pPr><w:spacing w:line="6000" w:lineRule="exact"/></w:pPr><w:r><w:t>Tall</w:t></w:r></w:p>
+              <w:p><w:r><w:t>Next</w:t></w:r></w:p>
+            </w:tc></w:tr>
+          </w:tbl>
+          <w:sectPr><w:pgSz w:w="4200" w:h="3000"/><w:pgMar w:top="150" w:right="150" w:bottom="150" w:left="150"/></w:sectPr>
+        </w:body></w:document>"#;
+        let parsed = parse_document_xml(xml, Limits::default(), PART, Vec::new()).unwrap();
+        let document = layout_document(parsed, Limits::default(), PART).unwrap();
+        let lines = document
+            .objects
+            .iter()
+            .filter_map(|o| o.text.as_deref().map(|text| (o.unit_index, text)))
+            .collect::<Vec<_>>();
+        assert_eq!(lines, [(0, "Tall"), (1, "Next")]);
+        assert_eq!(document.units.len(), 2);
+        assert!(
+            document
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::LayoutBudgetExceeded)
+        );
+    }
+
+    #[test]
+    fn tall_table_row_at_page_start_flows_each_column_without_skipping_lines() {
+        let column = |prefix, height| {
+            let lines = (0..32)
+                .map(|i| format!(r#"<w:p><w:pPr><w:spacing w:line="{height}" w:lineRule="exact"/></w:pPr><w:r><w:t>{prefix}{i}</w:t></w:r></w:p>"#))
+                .collect::<String>();
+            format!("<w:tc>{lines}</w:tc>")
+        };
+        let xml = format!(
+            r#"<w:document xmlns:w="w"><w:body>
+              <w:tbl><w:tblGrid><w:gridCol w:w="1800"/><w:gridCol w:w="1800"/></w:tblGrid>
+                <w:tr>{}{}</w:tr>
+              </w:tbl>
+              <w:sectPr><w:pgSz w:w="4200" w:h="3060"/><w:pgMar w:top="150" w:right="150" w:bottom="150" w:left="150"/></w:sectPr>
+            </w:body></w:document>"#,
+            column('A', 270),
+            column('B', 330),
+        );
+        let parsed =
+            parse_document_xml(xml.as_bytes(), Limits::default(), PART, Vec::new()).unwrap();
+        let document = layout_document(parsed, Limits::default(), PART).unwrap();
+        assert_eq!(document.units.len(), 4);
+        for prefix in ['A', 'B'] {
+            let mut index = 0;
+            for line in document
+                .objects
+                .iter()
+                .filter(|o| o.text.as_deref().is_some_and(|s| s.starts_with(prefix)))
+            {
+                assert_eq!(line.text.as_ref().unwrap(), &format!("{prefix}{index}"));
+                assert_eq!(line.unit_index, index / if prefix == 'A' { 10 } else { 8 });
+                index += 1;
+            }
+            assert_eq!(index, 32);
+        }
     }
 
     #[test]
